@@ -2,3 +2,7 @@
 /UnrealProbe/Scripts/local_config.lua
 __pycache__/
 *.pyc
+
+/CXXHeaderDump/
+/UE4SS_ObjectDump.txt
+/UnrealProbe/Scripts/sdk_plan.tsv

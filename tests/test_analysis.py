@@ -49,12 +49,13 @@ class AnalysisTest(unittest.TestCase):
             self.skipTest("run mock_probe.lua and set UNREALPROBE_TEST_CAPTURES")
         root = Path(directory)
         d = summarize(next(root.glob("discovery_*.jsonl")))
-        self.assertEqual(d["class_count"], 3)
-        self.assertEqual(d["classes"]["Class /Script/End.EndPlayerCameraManager"]["super"], "Class /Script/Engine.PlayerCameraManager")
-        self.assertFalse(d["classes"]["BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C"]["properties_available"])
-        self.assertFalse(d["classes"]["BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C"]["functions_available"])
-        self.assertEqual(len(d["interpolation_candidates"]), 2)
-        self.assertEqual(d["discovery"][0]["objects"], 2)
+        self.assertEqual(d["class_count"], 0)
+        self.assertFalse(d["discovery"][0]["native_member_iteration"])
+        self.assertEqual(d["discovery"][0]["objects"], 5)
+        self.assertEqual(d["sdk_plan"][0]["rows"], 4)
+        self.assertEqual(len([o for o in d["objects"] if o["role"] == "camera_component"]), 2)
+        self.assertTrue(any(p["path"] == "SwitchInterpolationSpeed" and p["value"] == 9 and p["source"] == "sdk" for p in d["field_probes"]))
+        self.assertTrue(any(p["path"] == "FieldOfView" and p["value"] == 75 for p in d["field_probes"]))
         captures = [summarize(p) for p in root.glob("capture_*.jsonl")]
         c = next(c for c in captures if c["metadata"]["sample_mode"] == "transition")
         empty = next(c for c in captures if c["metadata"]["sample_mode"] == "empty")
@@ -67,7 +68,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(c["event_counts"]["marker"], 2)
         self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]
                          ["CameraCachePrivate.POV.Location.X"]["max"], 10)
-        self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]["SwitchInterpolationSpeed"]["max"], 9)
+        self.assertNotIn("SwitchInterpolationSpeed", c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"])
         self.assertEqual(load_capture(root / "bounded.jsonl")[2]["dropped"], 1)
         self.assertEqual(load_capture(root / "deferred.jsonl")[2]["dropped"], 2)
 

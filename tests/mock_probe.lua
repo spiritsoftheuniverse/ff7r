@@ -32,21 +32,22 @@ local f=object('Function /Script/Engine.PlayerController:SetViewTargetWithBlend'
 local c=object('Class /Script/End.EndPlayerCameraManager')
 local base=object('Class /Script/Engine.PlayerCameraManager')
 local controller_class=object('BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C')
-function base:GetSuperStruct() return nil end
-function base:ForEachProperty(cb) cb({GetFName=function() return {ToString=function() return 'BlendTimeToGo' end} end}) end
-function base:ForEachFunction(cb) cb(f) end
-function controller_class:GetSuperStruct() return nil end
--- Simulate a failing native iterator and an unavailable function iterator.
-function controller_class:ForEachProperty(cb) error('mock native iterator failure') end
-function c:IsClass() return true end
-function c:GetSuperStruct() return base end
-function c:ForEachProperty(cb)
-    cb({GetFName=function() return {ToString=function() return 'SwitchInterpolationSpeed' end} end})
-    cb({GetFName=function() return {ToString=function() return 'CameraCachePrivate' end} end,
-        GetFullName=function() return 'StructProperty CameraCachePrivate' end})
+local native_calls=0
+for _,cls in ipairs({base,c,controller_class}) do
+    function cls:ForEachProperty() native_calls=native_calls+1; error('native iterator forbidden') end
+    function cls:ForEachFunction() native_calls=native_calls+1; error('native iterator forbidden') end
 end
-function c:ForEachFunction(cb) cb(f) end
+local actor_path='/Game/Level/Game/EndGame.EndGame:PersistentLevel.EndCameraActor'
+local actor_class=object('Class /Script/Engine.CameraActor')
+local component_class=object('Class /Script/Engine.CameraComponent')
+local component=object('CameraComponent '..actor_path..'.CameraComponent',{FieldOfView=75,CameraLagSpeed=2,RelativeLocation={X=5}})
+function component:GetClass() return component_class end
+local extra=object('CameraComponent '..actor_path..'.ExtraCamera',{FieldOfView=60})
+function extra:GetClass() return component_class end
+local actor=object('CameraActor '..actor_path,{CameraComponent=component,RootComponent=component})
+function actor:GetClass() return actor_class end
 local cam=object('EndPlayerCameraManager /Game/Test.Camera', {BlendTimeToGo=0.5,SwitchInterpolationSpeed=9,CameraCachePrivate={POV={Location={X=1,Y=2,Z=3}, FOV=90}}})
+cam.ViewTarget={Target=actor}
 function cam:GetClass() return c end
 function cam:IsClass() return false end
 local pc=object('EndPlayerControllerBP_C /Game/Test.Controller',{PlayerCameraManager=cam,Pawn=object('Cloud /Game/Test.Cloud')})
@@ -69,6 +70,9 @@ function FindFirstOf(name)
 end
 function StaticFindObject(path)
     if path=='/Script/Engine.PlayerController:SetViewTargetWithBlend' then return f end
+    if path==actor_path then return actor end
+    if path==actor_path..'.ExtraCamera' then return extra end
+    assert(path~='/Game/Other.Unrelated')
 end
 function RegisterHook(path,pre,post)
     assert(not registered[path]); registered[path]={pre,post}; return 1,2
@@ -76,10 +80,17 @@ end
 function UnregisterHook(path,pre,post)
     assert(pre==1 and post==2); registered[path]=nil
 end
-package.preload.local_config=function() return {capture_dir=dir} end
+local plan=assert(io.open(dir..'/plan.tsv','w'))
+plan:write('field\tmanager\tEndPlayerCameraManager\tSwitchInterpolationSpeed\n')
+plan:write('field\tcamera_component\tCameraComponent\tCameraLagSpeed\n')
+plan:write('object\tcamera_component\tCameraComponent\t'..actor_path..'.ExtraCamera\n')
+plan:write('object\tcamera_component\tCameraComponent\t/Game/Other.Unrelated\n')
+plan:close()
+package.preload.local_config=function() return {capture_dir=dir,sdk_plan=dir..'/plan.tsv'} end
 dofile('UnrealProbe/Scripts/main.lua')
 assert(loop and next(keys))
 press('F6')
+assert(native_calls==0)
 press('F7')
 press('F8')
 local initial_searches=searches

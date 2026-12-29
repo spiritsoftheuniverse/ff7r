@@ -59,7 +59,7 @@ local function export(r, label, meta)
         math.floor((os.clock()%1000)*1000), serial)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'targeted-camera-v3'
+    meta.probe_revision = 'offline-sdk-camera-v4'
     meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
@@ -148,11 +148,11 @@ bind('F6', function()
     discovery:reset()
     log('targeted discovery started')
     local success, err = pcall(R.discover, profile,
-        {classes=32,members=160},
-        function(k,v) discovery:add(k,v) end)
+        {objects=16},
+        function(k,v) discovery:add(k,v) end, config.sdk_plan)
     if success then discovered=err else discovery:add('error',{message=R.text(tostring(err))}) end
     discovery.active=false
-    export(discovery,'discovery',{mode='reflection', success=success})
+    export(discovery,'discovery',{mode='named_fields', success=success})
 end)
 bind('F7', function()
     if capture.active then log('stop recording before changing hooks'); return end
@@ -206,4 +206,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: targeted-camera-v3; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: offline-sdk-camera-v4; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')

@@ -42,18 +42,30 @@ worked; revised discovery is not yet runtime-tested. Capability checks fail clos
   configures its Scripts directory on package.path.
 
 
-## Exact installed-build upstream review
-- [c0a8d4c LuaUStruct.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUStruct.cpp):
-  GetSuperStruct and both member enumerators exist. Call them directly, outside
-  ForEachUObject callbacks. The observed failure is inside the native iterator;
-  the exact cause has not been established.
-- [LuaUClass.hpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/include/LuaType/LuaUClass.hpp)
-  uses UStruct as Super; [LuaUObject.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUObject.cpp)
-  auto-constructs UClass wrappers and GetClass uses UClass::construct.
-- [LuaUObject.hpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/include/LuaType/LuaUObject.hpp):
-  Reflection():GetProperty(name) is a named lookup, not an enumeration API.
-  F6 records its observed result for the candidate top-level paths where available.
+## Exact installed-build upstream review (c0a8d4c)
+Full source commit: `c0a8d4cb259dccb8d7b58aec8b89e51c97222f9b`.
+- [LuaUStruct.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUStruct.cpp):
+  both native member enumerators exist but the supplied traceback shows failure
+  even when not nested in a global iterator. Neither is called by v4.
+- [LuaUObject.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUObject.cpp)
+  supports GetClass and reflected member indexing; used for bounded named reads.
 - [LuaMod.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/Mod/LuaMod.cpp):
-  StaticFindObject(path) auto-constructs an object wrapper; used only for exact
-  class re-resolution and named UFunction candidates. ForEachUObject is not used
-  in the revised F6 path. No unsupported cast or raw offset is introduced.
+  StaticFindObject resolves already-loaded objects. GenerateSDK writes CXXHeaderDump
+  under the working directory; DumpAllObjects writes UE4SS_ObjectDump.txt using
+  the configured output directory. The probe does not invoke either dumper.
+- [Built-in Keybinds](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/assets/Mods/Keybinds/Scripts/main.lua):
+  Ctrl+H calls GenerateSDK(), Ctrl+J calls DumpAllObjects().
+- [Dumpers documentation at c0a8d4c](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/feature-overview/dumpers.md):
+  generated .hpp per package and blueprint; object paths, owner and class metadata.
+  Both force-load settings default to 0; keep them off to avoid forced asset loads.
+- [Generator.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/SDKGenerator/Generator.cpp)
+  emits class/struct declarations with public inheritance, field declarations and
+  optional offset/size comments, and one-line function declarations.
+- [ObjectToString.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/ObjectDumper/ObjectToString.cpp)
+  emits full names and hexadecimal metadata; the Python parser discards addresses.
+- [GUI Dumpers.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/GUI/Dumpers.cpp)
+  exposes Dump CXX Headers, also writing CXXHeaderDump.
+
+These are source-verified facilities, not a claim that a dump has been run on
+the user's game. Local mock tests use source-shaped generated header/dump
+fixtures. SDK output is reflected metadata, not complete native C++ code.

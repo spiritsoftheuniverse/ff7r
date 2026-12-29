@@ -2,6 +2,7 @@
 param(
     [string]$UE4SSRoot = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss',
     [string]$CaptureDir = '',
+    [string]$SdkPlan = '',
     [ValidateSet('transition','minimal','empty','full')][string]$SampleMode = 'transition',
     [ValidateRange(16,1000)][int]$IntervalMs = 16,
     [ValidateRange(1,120)][int]$DurationSeconds = 20,
@@ -43,6 +44,12 @@ function LuaString([string]$Value) {
     if ($Value -match '[\x00-\x1f]') { throw 'Control characters in Lua config value.' }
     return '"' + $Value.Replace('\','\\').Replace('"','\"') + '"'
 }
+$planConfig = 'nil'
+if ($SdkPlan) {
+    $SdkPlan = (Resolve-Path -LiteralPath $SdkPlan).Path
+    if (!(Test-Path -LiteralPath $SdkPlan -PathType Leaf) -or (Get-Item -LiteralPath $SdkPlan).Length -gt 65536) { throw 'SDK plan must be a file of at most 64 KiB.' }
+    $planConfig = LuaString ((Join-Path $targetAbs 'Scripts\sdk_plan.tsv').Replace('\','/'))
+}
 $hooks = ($ExtraHook | ForEach-Object { LuaString $_ }) -join ', '
 $config = @"
 return {
@@ -52,6 +59,7 @@ return {
     interval_ms = $IntervalMs,
     duration_s = $DurationSeconds,
     extra_hooks = {$hooks},
+    sdk_plan = $planConfig,
     sample_classes = {PlayerCameraManager=$(LuaString $CameraClass), PlayerController=$(LuaString $ControllerClass)}
 }
 "@
@@ -62,6 +70,7 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $source 'Scripts') -Destination $stage -Recurse
     Copy-Item -LiteralPath (Join-Path $source 'enabled.txt') -Destination $stage
+    if ($SdkPlan) { Copy-Item -LiteralPath $SdkPlan -Destination (Join-Path $stage 'Scripts\sdk_plan.tsv') }
     [IO.File]::WriteAllText((Join-Path $stage 'Scripts\local_config.lua'), $config, (New-Object Text.UTF8Encoding($false)))
     [IO.File]::WriteAllText((Join-Path $stage '.unrealprobe-owner'), $owner)
     if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup }

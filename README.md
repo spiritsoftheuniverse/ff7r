@@ -33,7 +33,7 @@ Run discovery while in a real battle, not at startup or in a loading screen.
 
 | Key | Action |
 | --- | --- |
-| F6 | Discover resolved camera/controller class chains, export discovery JSONL immediately |
+| F6 | Discover named camera/controller/actor/component fields; export discovery JSONL immediately |
 | F7 | Attach selected, already-loaded UFunctions; second press detaches |
 | F8 | Start recording; second press stops (unexported recording protected) |
 | F9 | Numbered event marker (while recording) |
@@ -93,13 +93,13 @@ sample summaries/marker neighborhoods. Compare equal-duration trials cautiously.
 One JSON object per line: header, ordered event lines, footer. Events have
 `seq`, `kind`, `unix_s`, `lua_clock_s`, `data`. Sample events also contain
 a shared per-poll `sample_index` (one index across camera and controller).
-Discovery includes object names, matched classes, superclass, reflected member
-names, function paths and a discovery-limit summary. Hooks include exact path,
+Discovery includes object identities, component links, readable named fields,
+exact function probes and a discovery-limit summary. Offline SDK parsing provides inheritance and member lists. Hooks include exact path,
 callback phase, context name and up to eight immediate primitive/object-name
 argument snapshots. Unknown values are omitted, with Lua type shown. No remote
 wrapper survives a callback. Native hooks may have first/pre and native_post
 records; Blueprint/script hooks may only produce first (post). Do not interpret
-first as universally pre. Markers are manual human input, not exact game events.
+first as universally pre. Markers are manual or automatic observed pawn changes, not exact engine events.
 
 `unix_s` is coarse wall clock and `lua_clock_s` is the Lua platform-specific
 clock; no measured frame-exact or millisecond wall-time claim is made. Sequence
@@ -123,12 +123,10 @@ clock in a later iteration before computing physical camera transition latency.
   Default duration 20 seconds (configurable 1–120, coarse wall clock).
   Drop-new policy, footer counts attempted, retained and dropped. The footer and
   header are outside the event byte budget. Unexported recordings are protected.
-- Discovery: targeted live camera and controller class chains, max 12 ancestors
-  per instance, 32 classes total and 160 visited members of each kind per class.
-  No global object-array iteration. Member iteration errors and availability
-  are recorded per owner. Named property and function probes are a partial
-  fallback, not exhaustive enumeration if APIs fail. Actual property values are
-  read only for known paths or enumerated scalar interpolation candidates.
+- Discovery: F6 only, up to 16 runtime objects, direct named field reads,
+  at most 128 SDK plan rows and 96 SDK field probes, no global object or native
+  member iteration. The persistent actor path must match exactly. Component names
+  and values are observable candidates, not a proof of camera-speed control.
 - Sampling: one pending game-thread task; object lookup once per capture,
   per-sample shared-path caching, no remote structs retained across ticks.
   Cached UObject wrappers are validity-checked and dropped at stop. Avoid
@@ -179,25 +177,50 @@ or Rebirth runtime was available in the development environment.
 
 See [UE4SS_API.md](UE4SS_API.md) for verified API/source references and caveats.
 
-## Targeted camera investigation revision
-Runtime evidence from the supplied UE4SS.log (3.0.1 Beta c0a8d4c) and baseline
-capture: 301 polls / 617 events, no drops, 14 Pawn changes, 73 ms summed
-Lua clock sampling cost at 100 ms. Actual speed control has not been identified.
-The F6 stack trace was inside ForEachProperty within ForEachUObject; the exact
-upstream SHA exposes the member-iteration APIs. The new F6 never invokes a
-native member iterator inside an object-array iterator. It walks GetClass /
-GetSuperStruct from the two resolved objects, retries missing wrapper methods
-via exact StaticFindObject, and retains per-class errors and named fallback probes.
-This is a compatibility mitigation, not a claim of runtime success on that build.
+## Offline SDK revision (v4)
+The supplied capture from 09:37 confirmed 1,130 polls, 11 automatic pawn-change
+markers, and an unchanged manager ViewTarget.Target:
+`CameraActor /Game/Level/Game/EndGame.EndGame:PersistentLevel.EndCameraActor`.
+The pending target was not resolved; blend parameters were not readable.
+No camera-speed tuning parameter has yet been confirmed.
 
-The transition mode samples camera XYZ/yaw, Pawn, cache timestamp, current/pending
-targets, pending target position, BlendTimeToGo and candidate BlendParams fields.
-Some paths may be absent/unreflected. After F6, up to eight actual reflected
-numeric/boolean properties per resolved class with interpolation-related names
-are included in subsequent transition/full captures in that session only.
-All are observational candidates, not confirmed tuning parameters.
-Automatic pawn-change markers include the prior/next pawn and sample index;
-an unresolved sample resets the comparison. No gameplay function is invoked.
+The supplied F6 traceback still fails in the native member enumerator even
+outside global iteration. This revision calls neither ForEachProperty nor
+ForEachFunction, nor ForEachUObject. F6 follows the manager's actual ViewTarget,
+verifies the exact persistent actor, and checks its CameraComponent and
+RootComponent by name. Additional loaded component paths can be provided by
+the offline SDK plan. F6 never calls gameplay UFunctions or changes properties.
+The 16 ms sampler uses the same fixed transition fields as before, with no SDK
+discovery work or new actor paths in the polling loop. F7 remains optional.
+
+### Generate SDK and object dump (once, separately from recording)
+1. In UE4SS-settings.ini, leave both LoadAllAssetsBeforeGeneratingCXXHeaders
+   and LoadAllAssetsBeforeDumpingObjects set to 0. Do not force-load all assets.
+2. Launch Rebirth and enter a battle. With recording and hooks off, press
+   Ctrl+H (built-in Keybinds mod -> GenerateSDK). Wait for completion.
+3. Press Ctrl+J (built-in Keybinds mod -> DumpAllObjects). Wait for completion.
+   The default outputs are CXXHeaderDump and UE4SS_ObjectDump.txt under ue4ss.
+   An altered object dump directory or customized keybind may change this.
+   The UE4SS GUI also exposes Dump CXX Headers. These dumps can be expensive;
+   do not benchmark or switch characters while they run.
+4. Exit the game and parse locally, without committing generated dumps:
+
+```powershell
+Set-Location F:\dev\ff7r
+$ue = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss'
+py -3 .\tools\parse_sdk.py --sdk "$ue\CXXHeaderDump" --objects "$ue\UE4SS_ObjectDump.txt" --out .\captures\sdk_camera.json --plan .\captures\sdk_probe.tsv
+.\DEPLOY.ps1 -SdkPlan .\captures\sdk_probe.tsv
+```
+
+The JSON describes parsed class inheritance, camera/transition field candidates,
+function declarations, exact loaded function paths, and actor-owned component
+paths. The TSV is bounded data only (no executable code, memory addresses or
+automatic hooks). Runtime verifies class and exact object path, then records
+named field results with source=sdk in F6. Reload and enter battle; hit F6,
+wait for export, then F8, switch characters, F10 to export the short capture.
+Share discovery JSONL, sdk_camera.json and the capture JSONL; keep raw dumps
+local. The parser is intentionally scoped to UE4SS-generated headers; overloaded,
+ambiguous, unsupported or unreflected native members may not be recovered.
 
 Default deploy: transition, 16 ms, 20 s. Override as needed:
 ```powershell
@@ -205,7 +228,6 @@ Default deploy: transition, 16 ms, 20 s. Override as needed:
 .\DEPLOY.ps1 -SampleMode empty -IntervalMs 16 -DurationSeconds 10
 .\DEPLOY.ps1 -SampleMode transition -IntervalMs 33 -DurationSeconds 20
 ```
-F11 cycles transition -> minimal -> empty -> full -> transition. For empty-mode
-scheduler isolation leave hooks detached. F10 may also open the other installed
-ConsoleEnabler mod's console (observed in supplied log); F10 did export successfully.
+F11 cycles transition -> minimal -> empty -> full -> transition. F10 may also
+open ConsoleEnabler's console; F10 previously exported successfully.
 Stop/export before leaving battle. Restart after deployment.

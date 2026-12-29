@@ -9,8 +9,18 @@ return {
         '/Script/Engine.Controller:Possess',
         '/Script/Engine.Controller:UnPossess',
     },
+    camera_discovery={
+        actor_path='/Game/Level/Game/EndGame.EndGame:PersistentLevel.EndCameraActor',
+        component_links={'CameraComponent','RootComponent'},
+        actor_fields={{'CameraComponent'},{'RootComponent'},{'AutoActivateForPlayer'}},
+        component_fields={{'FieldOfView'},{'AspectRatio'},{'ProjectionMode'},{'bUsePawnControlRotation'},
+            {'bConstrainAspectRatio'},{'bEnableCameraLag'},{'CameraLagSpeed'},{'CameraRotationLagSpeed'},
+            {'TargetArmLength'},{'AttachParent'}, {'RelativeLocation','X'},{'RelativeLocation','Y'},
+            {'RelativeLocation','Z'},{'RelativeRotation','Pitch'},{'RelativeRotation','Yaw'},
+            {'RelativeRotation','Roll'},{'ComponentVelocity','X'},{'ComponentVelocity','Y'},{'ComponentVelocity','Z'}},
+    },
     samples={
-        {class='EndPlayerCameraManager', fallback='PlayerCameraManager', via={class='EndPlayerControllerBP_C', fallback='PlayerController', field='PlayerCameraManager'}, paths={
+        {role='manager',class='EndPlayerCameraManager', fallback='PlayerCameraManager', via={role='controller',class='EndPlayerControllerBP_C', fallback='PlayerController', field='PlayerCameraManager'}, paths={
             {'CameraCachePrivate','POV','Location','X'},
             {'CameraCachePrivate','POV','Location','Y'},
             {'CameraCachePrivate','POV','Location','Z'},
@@ -25,7 +35,7 @@ return {
             {'PendingViewTarget','POV','Location','Z'}, {'CameraCachePrivate','TimeStamp'},
             {'BlendParams','BlendTime'}, {'BlendParams','BlendExp'}, {'BlendParams','BlendFunction'},
         }},
-        {class='EndPlayerControllerBP_C', fallback='PlayerController', paths={
+        {role='controller',class='EndPlayerControllerBP_C', fallback='PlayerController', paths={
             {'Pawn'}, {'PlayerCameraManager'}, {'ControlRotation','Pitch'},
             {'ControlRotation','Yaw'}, {'ControlRotation','Roll'},
         }},

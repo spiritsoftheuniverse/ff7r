@@ -1,5 +1,4 @@
 local M = {}
-local array = require('probe.json').array
 function M.safe(fn, ...)
     local ok, value = pcall(fn, ...)
     if ok then return value end
@@ -75,100 +74,125 @@ function M.resolve(profile)
     return results
 end
 
-local function method(o, key)
-    local f = M.field(o,key)
-    if type(f) == 'function' then return f end
-end
-local function enumerate(c, key, limit, convert)
-    local out, calls = array(), 0
-    local f = method(c,key)
-    if not f then return out,false,'method unavailable',false end
-    -- Direct pcall, never under ForEachUObject or another native iterator.
-    local ok, err = pcall(f,c,function(item)
-        calls=calls+1
-        local success, value = pcall(convert,item)
-        if success and value then out[#out+1]=value end
-        return calls >= limit
-    end)
-    return out,ok,not ok and M.text(tostring(err)) or nil,calls>=limit
-end
-function M.discover(profile, limits, emit)
-    local seen, classes, objects, candidates = {},0,0,{}
-    local function describe(c)
-        local name=M.name(c)
-        if not name then return nil end
-        local parent=M.safe(function() return c:GetSuperStruct() end)
-        if seen[name] then return parent,seen[name] end
-        if classes>=limits.classes then return parent end
-        classes=classes+1
-        local props,pok,perr,pcap=enumerate(c,'ForEachProperty',limits.members,function(p)
-            local n=M.text(M.safe(function() return p:GetFName():ToString() end))
-            local full=M.text(M.safe(function() return p:GetFullName() end))
-            if n then return {name=n,full_name=full} end
-        end)
-        local funcs,fok,ferr,fcap=enumerate(c,'ForEachFunction',limits.members,M.name)
-        seen[name]=props
-        emit('class',{name=name,super=M.name(parent),properties=props,functions=funcs,
-            properties_available=pok,functions_available=fok,property_error=perr,function_error=ferr,
-            properties_capped=pcap,functions_capped=fcap})
-        return parent,props
+-- UE4SS c0a8d4c native member iterators can fail inside their callbacks.
+-- Discovery deliberately uses zero native member/global iteration, even as fallback.
+local function raw_read(o,path)
+    for _,k in ipairs(path) do
+        o=M.field(o,k)
+        if o==nil then return nil end
     end
-    for _,entry in ipairs(M.resolve(profile)) do
-        local spec,obj=entry.spec,entry.obj
-        if entry.name then objects=objects+1 end
-        local c=M.valid(obj) and M.safe(function() return obj:GetClass() end) or nil
-        emit('object',{name=entry.name,requested_class=spec.class,class=M.name(c),resolution=entry.method})
-        local selected, names={},{}
-        local root_class=c
-        local lineage={}
-        local depth=0
-        while M.valid(c) and depth<12 and classes<limits.classes do
-            local cn=M.name(c)
-            if not cn or lineage[cn] then break end
-            lineage[cn]=true; depth=depth+1
-            -- If the wrapper lacks methods, try the same exact reflected type
-            -- through StaticFindObject, which auto-constructs UClass wrappers.
-            if not method(c,'ForEachProperty') or not method(c,'GetSuperStruct') then
-                local path=cn:match('^%S+ (.+)$')
-                local rebound=path and M.safe(StaticFindObject,path)
-                if M.name(rebound)==cn and method(rebound,'ForEachProperty') then c=rebound end
+    return o
+end
+local function class_name(o)
+    return M.name(M.safe(function() return o:GetClass() end))
+end
+local function short_class(o)
+    local n=class_name(o)
+    return n and n:match('([%w_]+)$')
+end
+local function load_plan(path,emit)
+    local rows={}
+    if not path then return rows end
+    local f,err=io.open(path,'r')
+    if not f then emit('sdk_plan',{status='unavailable',error=M.text(err)}); return rows end
+    local data=f:read(65537) or ''; f:close()
+    if #data>65536 then emit('sdk_plan',{status='too_large'}); return rows end
+    for line in data:gmatch('[^\r\n]+') do
+        if #rows>=128 then break end
+        local kind,role,cls,value=line:match('^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$')
+        if (kind=='field' or kind=='object') and cls:match('^[%w_]+$') and #value<=512 then
+            if kind=='object' or value:match('^[%a_][%w_]*$') then
+                rows[#rows+1]={kind=kind,role=role,class=cls,value=value}
             end
-            local parent,props=describe(c)
-            for _,prop in ipairs(props or {}) do
-                if #selected<8 and not names[prop.name] and M.matches(prop.name,profile.interpolation_terms or {}) then
-                    -- Only primitive values from actual enumerated properties;
-                    -- never invoke a UFunction or retain an engine wrapper.
-                    local v=M.field(obj,prop.name)
-                    if type(v)=='number' or type(v)=='boolean' then
-                        selected[#selected+1]={prop.name}; names[prop.name]=true
-                        emit('interpolation_candidate',{requested_class=spec.class,owner=cn,name=prop.name,value=v})
-                    end
+        end
+    end
+    emit('sdk_plan',{status='loaded',rows=#rows})
+    return rows
+end
+function M.discover(profile, limits, emit, plan_path)
+    local roots,objects,seen={},0,{}
+    local function describe(role,obj,resolution,requested)
+        local name=M.name(obj)
+        if not name then
+            emit('object',{role=role,requested_class=requested,resolution=resolution,found=false}); return
+        end
+        roots[role]=roots[role] or {}
+        for _,entry in ipairs(roots[role]) do if entry.name==name then return end end
+        if objects>=limits.objects then return end
+        objects=objects+1
+        roots[role][#roots[role]+1]={obj=obj,name=name,class=short_class(obj)}
+        emit('object',{role=role,name=name,requested_class=requested,class=class_name(obj),resolution=resolution,found=true})
+        return obj
+    end
+    local function probe(role,obj,paths,source,requested)
+        for _,path in ipairs(paths) do
+            local v=M.read(obj,path)
+            emit('field_probe',{role=role,object=M.name(obj),requested_class=requested,path=table.concat(path,'.'),readable=v~=nil,value=v,source=source})
+        end
+    end
+    local manager
+    for _,entry in ipairs(M.resolve(profile)) do
+        local role=entry.spec.role or entry.spec.class
+        describe(role,entry.obj,entry.method,entry.spec.class)
+        probe(role,entry.obj,entry.spec.paths,'profile',entry.spec.class)
+        if role=='manager' then manager=entry.obj end
+    end
+    local camera=profile.camera_discovery
+    local plan=load_plan(plan_path,emit)
+    if camera then
+        local target=raw_read(manager,{'ViewTarget','Target'})
+        local expected=camera.actor_path
+        local function exact(obj,path)
+            local n=M.name(obj)
+            return n and n:match('^%S+ (.+)$')==path
+        end
+        local method='ViewTarget.Target'
+        if not exact(target,expected) then
+            target=M.safe(StaticFindObject,expected); method='StaticFindObject exact persistent actor'
+        end
+        if not exact(target,expected) then target=nil end
+        if describe('camera_actor',target,method,'CameraActor') then
+            probe('camera_actor',target,camera.actor_fields,'profile','CameraActor')
+            for _,link in ipairs(camera.component_links) do
+                local component=M.field(target,link)
+                emit('link_probe',{role='camera_actor',object=M.name(target),path=link,target=M.name(component)})
+                describe('camera_component',component,'camera_actor.'..link)
+            end
+            -- Only exact paths beneath this confirmed actor; never scan/load assets.
+            for _,row in ipairs(plan) do
+                if row.kind=='object' and row.role=='camera_component' and
+                    row.value:sub(1,#expected+1)==expected..'.' then
+                    local obj=M.safe(StaticFindObject,row.value)
+                    if exact(obj,row.value) and short_class(obj)==row.class then
+                        describe('camera_component',obj,'SDK object dump exact path')
+                    else emit('link_probe',{role='camera_actor',path=row.value,source='sdk',found=false}) end
                 end
             end
-            c=parent
-        end
-        candidates[spec.class]=selected
-        -- Named fallback is also useful when member enumeration is unavailable.
-        -- Probe only profile paths; this is not a claim of complete enumeration.
-        local reflected=M.valid(root_class) and M.safe(function() return root_class:Reflection() end)
-        local checked={}
-        for _,path in ipairs(spec.paths) do
-            if reflected and not checked[path[1]] then
-                checked[path[1]]=true
-                local p=M.safe(function() return reflected:GetProperty(path[1]) end)
-                local n=M.valid(p) and M.text(M.safe(function() return p:GetFName():ToString() end)) or nil
-                emit('property_probe',{requested_class=spec.class,name=path[1],confirmed=n==path[1]})
+            for _,entry in ipairs(roots.camera_component or {}) do
+                probe('camera_component',entry.obj,camera.component_fields,'profile',entry.class)
             end
-            local v=M.read(obj,path)
-            emit('field_probe',{requested_class=spec.class,path=table.concat(path,'.'),readable=v~=nil,value=v})
+        end
+    end
+    local sdk_reads=0
+    for _,row in ipairs(plan) do
+        if row.kind=='field' then
+            for _,entry in ipairs(roots[row.role] or {}) do
+                local key=entry.name..':'..row.value
+                if entry.class==row.class and not seen[key] and sdk_reads<96 then
+                    sdk_reads=sdk_reads+1
+                    seen[key]=true
+                    probe(row.role,entry.obj,{{row.value}},'sdk',entry.class)
+                end
+            end
         end
     end
     for _,path in ipairs(profile.hooks or {}) do
         local n=M.name(M.safe(StaticFindObject,path))
         emit('function_probe',{path=path,loaded=n~=nil and n:match('^Function ')~=nil,full_name=n})
     end
-    emit('discovery_summary',{strategy='targeted_class_chain',inspected=objects,classes=classes,objects=objects,
-        class_limit=limits.classes,member_limit=limits.members})
-    return candidates
+    emit('discovery_summary',{strategy='named_fields_offline_sdk',inspected=objects,classes=0,objects=objects,
+        object_limit=limits.objects,native_member_iteration=false,plan_rows=#plan})
+    -- Do not add SDK candidates to the 16 ms recorder automatically.
+    return {}
 end
 return M
