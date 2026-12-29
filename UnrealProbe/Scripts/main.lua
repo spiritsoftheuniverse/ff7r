@@ -59,7 +59,7 @@ local function export(r, label, meta)
         math.floor((os.clock()%1000)*1000), serial)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'offline-sdk-camera-v4'
+    meta.probe_revision = 'root-transform-v5'
     meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
@@ -76,7 +76,7 @@ local function resolve()
         end
         for _,path in ipairs(spec.paths) do
             local k=table.concat(path,'.')
-            if mode=='full' or minimal[k] or (mode=='transition' and transition[k]) then add(path) end
+            if mode=='full' or minimal[k] or (mode=='transition' and (transition[k] or k=='MainCameraActor' or k:match('^MainCameraActor%.RootComponent%.') or k:match('^Pawn%.RootComponent%.') or k:match('^CameraCachePrivate%.POV%.Rotation%.'))) then add(path) end
         end
         if mode=='full' or mode=='transition' then
             for _,path in ipairs(discovered[spec.class] or {}) do add(path) end
@@ -206,4 +206,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: offline-sdk-camera-v4; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: root-transform-v5; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')

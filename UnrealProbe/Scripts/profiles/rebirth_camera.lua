@@ -21,6 +21,7 @@ return {
     },
     samples={
         {role='manager',class='EndPlayerCameraManager', fallback='PlayerCameraManager', via={role='controller',class='EndPlayerControllerBP_C', fallback='PlayerController', field='PlayerCameraManager'}, paths={
+            {'MainCameraActor'}, {'MainCameraActor','RootComponent','RelativeLocation','X'}, {'MainCameraActor','RootComponent','RelativeLocation','Y'}, {'MainCameraActor','RootComponent','RelativeLocation','Z'}, {'MainCameraActor','RootComponent','RelativeRotation','Pitch'}, {'MainCameraActor','RootComponent','RelativeRotation','Yaw'}, {'MainCameraActor','RootComponent','RelativeRotation','Roll'},
             {'CameraCachePrivate','POV','Location','X'},
             {'CameraCachePrivate','POV','Location','Y'},
             {'CameraCachePrivate','POV','Location','Z'},
@@ -36,7 +37,7 @@ return {
             {'BlendParams','BlendTime'}, {'BlendParams','BlendExp'}, {'BlendParams','BlendFunction'},
         }},
         {role='controller',class='EndPlayerControllerBP_C', fallback='PlayerController', paths={
-            {'Pawn'}, {'PlayerCameraManager'}, {'ControlRotation','Pitch'},
+            {'Pawn'}, {'Pawn','RootComponent','RelativeLocation','X'}, {'Pawn','RootComponent','RelativeLocation','Y'}, {'Pawn','RootComponent','RelativeLocation','Z'}, {'Pawn','RootComponent','RelativeRotation','Pitch'}, {'Pawn','RootComponent','RelativeRotation','Yaw'}, {'Pawn','RootComponent','RelativeRotation','Roll'}, {'PlayerCameraManager'}, {'ControlRotation','Pitch'},
             {'ControlRotation','Yaw'}, {'ControlRotation','Roll'},
         }},
     }

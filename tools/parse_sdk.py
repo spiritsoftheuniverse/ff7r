@@ -134,6 +134,22 @@ def analyze(sdk, dump=None):
         return owner in selected_owners and bool(TERMS.search(path.split(":", 1)[-1]))
     report["function_paths"] = sorted(set(p for p in functions if relevant(p)))
     report["dump_properties"] = [p for p in properties if relevant(p["path"])]
+    # Offline only: search game-specific declarations beyond the runtime roots.
+    game_candidates = []
+    camera_term = re.compile(r"camera|viewtarget|view_target", re.I)
+    motion_term = re.compile(r"blend|interp|lerp|damp|smooth|speed|lag|transition|switch|follow", re.I)
+    for declarations in classes.values():
+        for cls in declarations:
+            if not Path(cls["file"]).name.lower().startswith("end"):
+                continue
+            members = cls["properties"] + cls["functions"]
+            camera_class = bool(camera_term.search(cls["name"]))
+            hits = [x for x in members if camera_term.search(x["name"]) or
+                    (camera_class and motion_term.search(x["name"]))]
+            if hits:
+                game_candidates.append({"name": cls["name"], "file": cls["file"],
+                                        "line": cls["line"], "members": hits})
+    report["game_camera_candidates"] = game_candidates
     report["plan_rows"] = min(len(plan), 128)
     if len(plan) > 128:
         report["warnings"].append("Runtime plan truncated to 128 rows; full candidates remain in JSON.")
