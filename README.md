@@ -543,3 +543,16 @@ readback fails, do not force restoration: inspect again and, if unsafe, exit the
 game without saving. Never reuse a journal across game launches. No injection
 or new UE4SS deployment is needed for this companion. Existing F8 capture and
 deployment remain unchanged. Mock tests are not live Windows/game validation.
+
+
+## Native combat camera execution trace (Phase A)
+
+This revision adds a standalone reversible native execution tracer for the
+previously identified camera-leap and leader-change functions/callsites, plus
+local build, capture, analysis and regression scripts. See
+[COMBAT_CAMERA_NATIVE_TRACE.md](COMBAT_CAMERA_NATIVE_TRACE.md) for probe table,
+validation rules, static hypothesis, build/test commands, the three capture
+scenarios (stationary combat baseline, repeated character switching, ordinary
+movement) and the analysis command. No gameplay parameter is changed by the
+tracer; every patched byte is restored on stop and verified. No interactive
+combat results are claimed in this revision.

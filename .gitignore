@@ -9,3 +9,5 @@ __pycache__/
 /camera_leap_work/
 /tools/CameraLeap/bin/
 /tools/CameraLeap/obj/
+
+/native_tracer/build/
