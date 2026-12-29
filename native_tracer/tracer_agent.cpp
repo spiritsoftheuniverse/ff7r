@@ -760,10 +760,10 @@ static void switch_speed_event(ProbeCfg* pc, ThreadCounts* t, SavedFrame* f, Tra
     if (pc->rva==entry_rva) {
         t->speed_entry_module=0; t->speed_pre_invocation=0;
         uint64_t identity=0;
-        if (ev.stack_top==base+caller_rva && f->rcx>state_offset &&
-            f->r14==f->rcx-state_offset && switch_identity(f->r14,&identity)) {
-            t->speed_entry_module=f->r14; t->speed_entry_invocation=ev.inv_id;
-            if (g_switch_module==f->r14 && g_switch_identity==identity && g_switch_tid==ev.tid)
+        uint64_t candidate=entry_module(ev.stack_top,base,f->rcx,f->r14,f->rbx);
+        if (candidate && switch_identity(candidate,&identity)) {
+            t->speed_entry_module=candidate; t->speed_entry_invocation=ev.inv_id;
+            if (g_switch_module==candidate && g_switch_identity==identity && g_switch_tid==ev.tid)
                 g_switch_last_seen=ev.qpc;
         }
         return;

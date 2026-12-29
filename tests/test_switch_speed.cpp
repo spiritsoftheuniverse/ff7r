@@ -8,6 +8,14 @@
 #include <limits>
 using namespace camera_switch;
 int main() {
+    constexpr uint64_t base=0x7ff7822a0000ULL, module=0x7fee87564900ULL;
+    constexpr uint64_t state=module+state_offset, other=0x7fef274fa840ULL;
+    assert(entry_module(base+caller_rva,base,state,module,other)==module);
+    assert(entry_module(base+consecutive_caller_rva,base,state,other,module)==module);
+    assert(!entry_module(base+caller_rva,base,state,other,module));
+    assert(!entry_module(base+consecutive_caller_rva,base,state,module,other));
+    assert(!entry_module(base+0x1234,base,state,module,module));
+    assert(!entry_module(base+caller_rva,base,0,module,module));
     Timing before{.75f,.03347f,.03347f,.75f*(1-.03347f),1-.03347f}, after{};
     assert(coherent(before));
     assert(plan(before,4,after));
