@@ -105,6 +105,8 @@ def summarize(path, window=20):
             "data_arrays": [r["data"] for r in events if r["kind"] == "data_array"],
             "data_maps": [r["data"] for r in events if r["kind"] == "data_map"],
             "data_tables": [r["data"] for r in events if r["kind"] == "data_table"],
+            "data_storage": [r["data"] for r in events if r["kind"] == "data_storage"],
+            "data_accessors": [r["data"] for r in events if r["kind"] == "data_accessor"],
             "data_summary": [r["data"] for r in events if r["kind"] == "data_summary"],
             "field_probes": [r["data"] for r in events if r["kind"] == "field_probe"],
             "property_probes": [r["data"] for r in events if r["kind"] == "property_probe"],

@@ -186,7 +186,7 @@ def main():
     for p in (args.out, args.plan):
         p.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    args.plan.write_text("# UnrealProbe SDK plan v1 (data only)\n" +
+    args.plan.write_text("# UnrealProbe SDK plan v2 (data only)\n" +
                          "".join("\t".join(row) + "\n" for row in plan), encoding="utf-8")
     print(f"{report['header_class_count']} class/struct declarations; {len(report['targets'])} targets; {len(plan)} plan rows")
     print(f"Report: {args.out}\nPlan: {args.plan}")

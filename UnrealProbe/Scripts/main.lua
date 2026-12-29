@@ -60,7 +60,7 @@ local function export(r, label, meta)
         math.floor((os.clock()%1000)*1000), serial)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'camera-data-v6'
+    meta.probe_revision = 'camera-data-v7'
     meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
@@ -209,4 +209,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: camera-data-v6; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: camera-data-v7; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')

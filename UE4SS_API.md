@@ -96,3 +96,18 @@ maps, row-name helper gating, zero gameplay changes and unchanged v5 polling.
 The actual game-specific object layouts and row helper runtime behavior are
 not yet tested in Rebirth. If the game exposes only native maps, this revision
 reports the limitation rather than guessing memory layouts.
+
+## v7 storage and getter evidence
+
+No new native API is introduced. Exact loaded UFunction identity checks reuse
+StaticFindObject, IsValid and GetFullName from the documented c0a8d4c API.
+Declared primitive properties and typed structs use the existing named
+UObject/UScriptStruct indexing path. FName conversion reuses ToString.
+A generated accessor declaration, even a method named Get or a const
+reference parameter, does not prove the implementation is read-only or the
+required accessor instance is available. v7 therefore records complete
+signatures and resolves selected getter identities without invoking them.
+The only supported invocation in data discovery remains the separately
+gated ordinary typed Engine GetDataTableRowNames helper described above.
+Container metadata does not cause a TMap or raw pointer read. This revision
+does not claim game-specific getter safety or live row access.

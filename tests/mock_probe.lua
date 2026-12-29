@@ -59,6 +59,11 @@ local rows={{NoCameraInterpolationChangeLeader=0},{NoCameraInterpolationChangeLe
 function rows:GetArrayNum() return 2 end
 local data_object=object('EndCameraData '..data_path,{Entries=rows,Override={bOverrideFollowSpeed=false,OverrideFollowSpeed=7.5}})
 local map_reads=0
+local getter_calls=0
+local getter_path='/Script/EndGame.EndCameraData:GetCameraThing'
+local getter_fn=object('Function '..getter_path)
+function data_object:GetCameraThing() getter_calls=getter_calls+1; error('getter must not run') end
+data_object.Count=42
 setmetatable(data_object,{__index=function(_,key)
     if key=='RowMap' then map_reads=map_reads+1; error('unsupported map') end
 end})
@@ -90,6 +95,7 @@ function FindFirstOf(name)
 end
 function StaticFindObject(path)
     if path=='/Script/Engine.PlayerController:SetViewTargetWithBlend' then return f end
+    if path==getter_path then return getter_fn end
     if path==data_path then return data_object end
     if path==table_path then return data_table end
     if path=='/Script/Engine.Default__DataTableFunctionLibrary' then return lib end
@@ -105,6 +111,7 @@ function UnregisterHook(path,pre,post)
     assert(pre==1 and post==2); registered[path]=nil
 end
 local plan=assert(io.open(dir..'/plan.tsv','w'))
+plan:write('# UnrealProbe SDK plan v2 (data only)\n')
 plan:write('field\tmanager\tEndPlayerCameraManager\tSwitchInterpolationSpeed\n')
 plan:write('field\tcamera_component\tCameraComponent\tCameraLagSpeed\n')
 plan:write('object\tcamera_component\tCameraComponent\t'..actor_path..'.ExtraCamera\n')
@@ -115,12 +122,16 @@ plan:write('data_struct\tEndCameraData\tOverride\tFEndCameraOverrideParam\n')
 plan:write('data_map\tEndCameraData\tRowMap\tFEndDataTablePartyEntry\n')
 plan:write('data_table\tDataTable\t'..table_path..'\t-\n')
 plan:write('data_api\tDataTableFunctionLibrary\tGetDataTableRowNames\t-\n')
+plan:write('data_scalar\tEndCameraData\tOverrideFollowSpeed\tFEndCameraOverrideParam\n')
+plan:write('data_storage\tEndCameraData\tRowMap\tUEndDataObject|TMap<FName, FEndDataTablePartyEntry>\n')
+plan:write('data_read\tEndCameraData\tCount\tUEndDataObject|int32\n')
+plan:write('data_accessor\tFunction\t'..getter_path..'\t-\n')
 plan:close()
 package.preload.local_config=function() return {capture_dir=dir,sdk_plan=dir..'/plan.tsv'} end
 dofile('UnrealProbe/Scripts/main.lua')
 assert(loop and next(keys))
 press('F6')
-assert(native_calls==0 and names_calls==1 and map_reads==0)
+assert(native_calls==0 and names_calls==1 and map_reads==0 and getter_calls==0)
 assert(rows[1].NoCameraInterpolationChangeLeader==0 and rows[2].NoCameraInterpolationChangeLeader==1)
 assert(data_object.Override.OverrideFollowSpeed==7.5 and data_object.Override.bOverrideFollowSpeed==false)
 press('F7')

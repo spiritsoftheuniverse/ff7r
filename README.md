@@ -284,3 +284,75 @@ not proof of runtime ownership or active rows.
 `tools/analyze_capture.py` now reports data_objects, data_values, data_arrays,
 data_maps, data_tables and data_summary for F6 exports. All discovery runs
 outside F8's polling loop. No gameplay setters or invasive native memory reads.
+
+## v7: prioritized resident data and typed animation overrides
+
+The two uploaded v6 discoveries each resolved 32 candidates and exhausted 96
+field probes without reaching the resident data objects. A shared scalar name
+(such as BlendInTime) does not establish ownership of a camera row struct.
+The v7 parser removes that inference and reserves candidates in this order:
+
+- EndDataObjectPartyEntry
+- EndDataObjectCameraSetting
+- EndDataObjectCameraModule
+- EndDataObjectBattleCharaCameraModuleID
+- EndDataObjectCommonSaveDataConfig
+- Up to eight each of EndAnimNotifyStateOverrideCameraParams and
+  EndAnimNotifyStateStealCamera, selected across player battle-animation folders.
+- Other SDK-typed owners, distributed by class within the remaining budget.
+
+Replaying the uploaded v6 report's known typed relationships and 2,942 exact
+candidate paths (not a new SDK dump) eliminated 2,567 false/non-target
+candidates and selected all five resident assets plus 16 override notifies.
+It cannot recover inherited declarations missing from that report.
+
+The regenerated SDK JSON now contains priority_storage (full declaration
+chains, including unresolved bases), accessor_declarations (including accessor
+structs and Blueprint libraries), accessor_candidates (signatures, getter
+heuristic and explicit runtime_call_allowed=false), loaded_accessor_paths,
+accessor_identity_checks, and selected_objects. Inherited game-data scalar
+fields are copied by name when the declaration supports a primitive read.
+Maps, unknown row storage, object pointers and other complex storage are
+reported as declaration metadata only. No row layouts are inferred from
+names. F6 checks exact loaded getter UFunction identities but does not invoke
+them: a reflected Get name/signature does not prove a read-only implementation
+or provide a valid accessor instance. This is the next evidence gate.
+
+Typed OverrideParameters reads include the verified follow-speed flag/value
+and other declared primitive override fields. Notify BlendInTime/BlendOutTime
+are reported separately under their own declaring class, not attributed to
+data-table rows. These assets are not proof of active leader-switch settings.
+For a typed BattleCharaCameraModuleID row, the declared CameraModuleID FName
+can be copied via ToString. Generic wildcard row reads remain unsupported.
+
+### Deploy and capture (v7)
+
+Close the game. Reuse the existing CXXHeaderDump and UObject dump:
+
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+$ue = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss'
+py -3 .\tools\parse_sdk.py --sdk "$ue\CXXHeaderDump" --objects "$ue\UE4SS_ObjectDump.txt" --out .\captures\sdk_camera.json --plan .\captures\sdk_probe.tsv
+powershell -ExecutionPolicy Bypass -File .\DEPLOY.ps1 -SdkPlan .\captures\sdk_probe.tsv
+```
+
+The new SDK plan header is v2; v7 rejects v1 data discovery plans with
+regenerate_v7_plan (the existing camera actor discovery remains compatible).
+Launch, enter battle, press F6 once, and wait for the discovery export log.
+Send sdk_camera.json and the new discovery JSONL; optionally send sdk_probe.tsv.
+F8 is not needed for this inspection. If loaded identities fail, regenerate the
+object dump in battle (Ctrl+J; Ctrl+H for the SDK headers if needed), close the
+game, reparse and redeploy. Keep F7 detached.
+
+F6 uses at most 32 planned data objects, eight tables, 96 typed field probes,
+192 typed value records (at most 64 from arrays, 16 per array), 40 resident
+storage probes, 32 notify blend probes, and 16 getter identity checks. The plan
+remains bounded to 128 data rows / 64 KiB combined. F8 remains the existing
+16 ms transform recorder; no discovery runs in its sampling loop.
+analyze_capture.py exports data_storage and data_accessors alongside existing
+data events. Readability and loaded identities are not evidence of active rows.
+
+Verification is local mock testing only, not in-game v7 validation. There are
+no gameplay writes, asset loads, native reflection iterator calls, raw memory
+offsets, or GitHub Actions in this revision.
