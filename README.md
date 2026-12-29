@@ -231,3 +231,56 @@ Default deploy: transition, 16 ms, 20 s. Override as needed:
 F11 cycles transition -> minimal -> empty -> full -> transition. F10 may also
 open ConsoleEnabler's console; F10 previously exported successfully.
 Stop/export before leaving battle. Restart after deployment.
+
+## v6: party-entry and camera data discovery
+
+The v5 capture confirmed the persistent MainCameraActor and pawn root transforms
+are readable. This revision keeps the same 16 ms transition sampling paths and
+adds a separate F6-only inspection of SDK-confirmed data owners.
+
+The uploaded SDK report identified these targets:
+
+- FEndDataTablePartyEntry.NoCameraInterpolationChangeLeader (uint8)
+- FEndCameraOverrideParam.bOverrideFollowSpeed (bool), OverrideFollowSpeed (float)
+- FEndDataTableCommonSaveDataConfig.CameraLeapTime (uint8), CameraMoveFollow,
+  CameraAttackFollow, CameraLengthBattle
+- FEndDataTableCameraSetting and FEndDataTableCameraModule blend fields
+
+These declarations are not proof that combat switching uses the values.
+The offline parser searches all generated headers for typed struct/array/map
+references and relevant accessor signatures, and joins them to exact loaded
+object paths from the object dump. The data_discovery section of sdk_camera.json
+includes full target declarations, candidate owner paths, matching function
+paths, and plan bounds. It never invokes the accessor candidates.
+
+Regenerate the plan from the existing dumps and redeploy (game closed):
+
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+$ue = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss'
+py -3 .\tools\parse_sdk.py --sdk "$ue\CXXHeaderDump" --objects "$ue\UE4SS_ObjectDump.txt" --out .\captures\sdk_camera.json --plan .\captures\sdk_probe.tsv
+powershell -ExecutionPolicy Bypass -File .\DEPLOY.ps1 -SdkPlan .\captures\sdk_probe.tsv
+```
+
+Enter battle, F6, F8, switch characters with settling time between switches,
+F10. Leave F7 detached. If practical, also F6 outside battle for comparison.
+Send the new SDK report, discovery JSONL and capture JSONL. If no data object
+resolves, regenerate Ctrl+H/Ctrl+J while in battle and reparse after exiting.
+
+F6 checks at most 48 exact objects, 96 named schema probes and 192 value
+records; it reads up to 16 entries per typed array and copies only primitive
+fields. Array ordinals are not asserted to be active party row IDs. A generic
+DataTable may expose RowStruct and, if both SDK signature and loaded function
+are verified, GetDataTableRowNames (up to 128 copied names). The engine may
+materialize the whole name list for that call. Generic row values are NOT read:
+the wildcard GetDataTableRowFromName custom thunk is unsafe in this build,
+and there is no supported Lua TMap binding. Known map owners are reported
+without indexing the map. Unresolved objects and unavailable fields are
+explicit; no assets are loaded, no defaults or game values modified, and no
+hooks are installed automatically. SDK candidates are name/type heuristics,
+not proof of runtime ownership or active rows.
+
+`tools/analyze_capture.py` now reports data_objects, data_values, data_arrays,
+data_maps, data_tables and data_summary for F6 exports. All discovery runs
+outside F8's polling loop. No gameplay setters or invasive native memory reads.

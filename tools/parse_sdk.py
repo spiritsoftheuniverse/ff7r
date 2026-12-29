@@ -1,6 +1,7 @@
 """Offline parser for UE4SS c0a8d4c CXXHeaderDump and UObject dump.
 No game access, native addresses, or executable Lua output.
 """
+from data_candidates import build as build_data_candidates
 import argparse
 import json
 import re
@@ -153,7 +154,21 @@ def analyze(sdk, dump=None):
     report["plan_rows"] = min(len(plan), 128)
     if len(plan) > 128:
         report["warnings"].append("Runtime plan truncated to 128 rows; full candidates remain in JSON.")
-    return report, plan[:128]
+    data_report, data_plan = build_data_candidates(classes, dump, lines, DUMP, short)
+    report["data_discovery"] = data_report
+    combined = plan[:128] + data_plan
+    # Runtime and deployment both impose a 64 KiB limit. Reserve header bytes.
+    size = 64
+    bounded = []
+    for row in combined:
+        size += len(("\t".join(row) + "\n").encode("utf-8"))
+        if size > 65536:
+            report["warnings"].append("Combined SDK plan reached 64 KiB; remaining rows omitted.")
+            report["data_discovery"]["plan_truncated"] = True
+            break
+        bounded.append(row)
+    report["data_discovery"]["plan_rows"] = sum(row[0].startswith("data_") for row in bounded)
+    return report, bounded
 
 
 def main():

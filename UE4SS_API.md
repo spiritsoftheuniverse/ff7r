@@ -69,3 +69,30 @@ Full source commit: `c0a8d4cb259dccb8d7b58aec8b89e51c97222f9b`.
 These are source-verified facilities, not a claim that a dump has been run on
 the user's game. Local mock tests use source-shaped generated header/dump
 fixtures. SDK output is reflected metadata, not complete native C++ code.
+
+## v6 DataTable and typed-array compatibility
+
+Exact upstream c0a8d4c:
+- [DataTables devlog](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/devlogs/datatables-in-ue4ss.md)
+  explains why the wildcard GetDataTableRowFromName custom thunk needs a
+  correctly populated FFrame property. Do not call it from the Lua probe.
+  Native GetRowMap/TMap examples in that document are not Lua APIs.
+- [LuaUObject.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUObject.cpp)
+  implements reflected struct/array reads and Lua table out parameters for
+  ordinary UFunctions. The typed GetDataTableRowNames(UDataTable*, TArray<FName>&)
+  helper is gated on the generated SDK signature and exact loaded function/CDO.
+  RowStruct itself is read by name when accessible.
+- [LuaTArray.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaTArray.cpp)
+  exposes GetArrayNum and 1-based indexing. Its out-of-range path can grow
+  the array; v6 indexes only within the actual count, capped at 16.
+- [FName documentation](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/lua-api/classes/fname.md)
+  confirms ToString for the copied row-name array.
+- [FindAllOf documentation](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/lua-api/global-functions/findallof.md)
+  confirms a whole class instance search is possible; v6 deliberately avoids
+  it and uses exact paths from the existing object dump, not a broad runtime scan.
+
+Mock tests cover typed arrays and direct struct reads, explicit unsupported
+maps, row-name helper gating, zero gameplay changes and unchanged v5 polling.
+The actual game-specific object layouts and row helper runtime behavior are
+not yet tested in Rebirth. If the game exposes only native maps, this revision
+reports the limitation rather than guessing memory layouts.

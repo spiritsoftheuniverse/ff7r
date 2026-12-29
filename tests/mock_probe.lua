@@ -48,10 +48,30 @@ local actor=object('CameraActor '..actor_path,{CameraComponent=component,RootCom
 function actor:GetClass() return actor_class end
 local cam=object('EndPlayerCameraManager /Game/Test.Camera', {BlendTimeToGo=0.5,SwitchInterpolationSpeed=9,CameraCachePrivate={POV={Location={X=1,Y=2,Z=3}, FOV=90}}})
 cam.ViewTarget={Target=actor}
+cam.MainCameraActor=actor
 function cam:GetClass() return c end
 function cam:IsClass() return false end
 local pc=object('EndPlayerControllerBP_C /Game/Test.Controller',{PlayerCameraManager=cam,Pawn=object('Cloud /Game/Test.Cloud')})
 function pc:GetClass() return controller_class end
+local data_path='/Game/Test.CameraData'
+local table_path='/Game/Test.PartyEntry'
+local rows={{NoCameraInterpolationChangeLeader=0},{NoCameraInterpolationChangeLeader=1}}
+function rows:GetArrayNum() return 2 end
+local data_object=object('EndCameraData '..data_path,{Entries=rows,Override={bOverrideFollowSpeed=false,OverrideFollowSpeed=7.5}})
+local map_reads=0
+setmetatable(data_object,{__index=function(_,key)
+    if key=='RowMap' then map_reads=map_reads+1; error('unsupported map') end
+end})
+local row_type=object('ScriptStruct /Script/EndDataObject.EndDataTablePartyEntry')
+local data_table=object('DataTable '..table_path,{RowStruct=row_type})
+local lib=object('DataTableFunctionLibrary /Script/Engine.Default__DataTableFunctionLibrary')
+local row_fn=object('Function /Script/Engine.DataTableFunctionLibrary:GetDataTableRowNames')
+local names_calls=0
+function lib:GetDataTableRowNames(t,out)
+    assert(t==data_table); names_calls=names_calls+1
+    out[1]={ToString=function() return 'PartyA' end}
+end
+function lib:GetDataTableRowFromName() error('wildcard forbidden') end
 local keys, registered, loop, queue = {}, {}, nil, {}
 Key={F6='F6',F7='F7',F8='F8',F9='F9',F10='F10',F11='F11'}
 function RegisterKeyBind(k,cb) keys[k]=cb end
@@ -70,6 +90,10 @@ function FindFirstOf(name)
 end
 function StaticFindObject(path)
     if path=='/Script/Engine.PlayerController:SetViewTargetWithBlend' then return f end
+    if path==data_path then return data_object end
+    if path==table_path then return data_table end
+    if path=='/Script/Engine.Default__DataTableFunctionLibrary' then return lib end
+    if path=='/Script/Engine.DataTableFunctionLibrary:GetDataTableRowNames' then return row_fn end
     if path==actor_path then return actor end
     if path==actor_path..'.ExtraCamera' then return extra end
     assert(path~='/Game/Other.Unrelated')
@@ -85,12 +109,20 @@ plan:write('field\tmanager\tEndPlayerCameraManager\tSwitchInterpolationSpeed\n')
 plan:write('field\tcamera_component\tCameraComponent\tCameraLagSpeed\n')
 plan:write('object\tcamera_component\tCameraComponent\t'..actor_path..'.ExtraCamera\n')
 plan:write('object\tcamera_component\tCameraComponent\t/Game/Other.Unrelated\n')
+plan:write('data_object\tEndCameraData\t'..data_path..'\t-\n')
+plan:write('data_array\tEndCameraData\tEntries\tFEndDataTablePartyEntry\n')
+plan:write('data_struct\tEndCameraData\tOverride\tFEndCameraOverrideParam\n')
+plan:write('data_map\tEndCameraData\tRowMap\tFEndDataTablePartyEntry\n')
+plan:write('data_table\tDataTable\t'..table_path..'\t-\n')
+plan:write('data_api\tDataTableFunctionLibrary\tGetDataTableRowNames\t-\n')
 plan:close()
 package.preload.local_config=function() return {capture_dir=dir,sdk_plan=dir..'/plan.tsv'} end
 dofile('UnrealProbe/Scripts/main.lua')
 assert(loop and next(keys))
 press('F6')
-assert(native_calls==0)
+assert(native_calls==0 and names_calls==1 and map_reads==0)
+assert(rows[1].NoCameraInterpolationChangeLeader==0 and rows[2].NoCameraInterpolationChangeLeader==1)
+assert(data_object.Override.OverrideFollowSpeed==7.5 and data_object.Override.bOverrideFollowSpeed==false)
 press('F7')
 press('F8')
 local initial_searches=searches
@@ -104,7 +136,7 @@ cam.CameraCachePrivate.POV.Location.X=10
 cam.BlendTimeToGo=0.25
 pc.Pawn=object('Tifa /Game/Test.Tifa')
 loop(); flush()
-assert(searches==initial_searches)
+assert(searches==initial_searches and names_calls==1)
 assert(select('#',registered[path][2](param,number))==0)
 press('F8')
 press('F8') -- refused until export

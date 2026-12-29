@@ -1,4 +1,5 @@
 local R = require('probe.reflection')
+local Data = require('probe.data')
 local Recorder = require('probe.recorder')
 local Hooks = require('probe.hooks')
 local array = require('probe.json').array
@@ -59,7 +60,7 @@ local function export(r, label, meta)
         math.floor((os.clock()%1000)*1000), serial)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'root-transform-v5'
+    meta.probe_revision = 'camera-data-v6'
     meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
@@ -151,8 +152,10 @@ bind('F6', function()
         {objects=16},
         function(k,v) discovery:add(k,v) end, config.sdk_plan)
     if success then discovered=err else discovery:add('error',{message=R.text(tostring(err))}) end
+    local data_ok, data_err=pcall(Data.discover,config.sdk_plan,function(k,v) discovery:add(k,v) end)
+    if not data_ok then discovery:add('error',{stage='data_discovery',message=R.text(tostring(data_err))}) end
     discovery.active=false
-    export(discovery,'discovery',{mode='named_fields', success=success})
+    export(discovery,'discovery',{mode='named_fields', success=success,data_success=data_ok})
 end)
 bind('F7', function()
     if capture.active then log('stop recording before changing hooks'); return end
@@ -206,4 +209,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: root-transform-v5; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: camera-data-v6; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')

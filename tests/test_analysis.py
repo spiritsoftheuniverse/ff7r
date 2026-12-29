@@ -56,6 +56,13 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(len([o for o in d["objects"] if o["role"] == "camera_component"]), 2)
         self.assertTrue(any(p["path"] == "SwitchInterpolationSpeed" and p["value"] == 9 and p["source"] == "sdk" for p in d["field_probes"]))
         self.assertTrue(any(p["path"] == "FieldOfView" and p["value"] == 75 for p in d["field_probes"]))
+        self.assertEqual(d["data_summary"][0]["plan_rows"], 6)
+        self.assertEqual(d["data_summary"][0]["values_recorded"], 3)
+        self.assertEqual(d["data_maps"][0]["status"], "unsupported_map_binding")
+        self.assertEqual(d["data_tables"][0]["status"], "names_only")
+        self.assertEqual(d["data_tables"][0]["row_names"], ["PartyA"])
+        self.assertTrue(any(v["values"].get("bOverrideFollowSpeed") is False for v in d["data_values"]))
+        self.assertEqual([v["values"]["NoCameraInterpolationChangeLeader"] for v in d["data_values"] if v["struct"] == "FEndDataTablePartyEntry"], [0, 1])
         captures = [summarize(p) for p in root.glob("capture_*.jsonl")]
         c = next(c for c in captures if c["metadata"]["sample_mode"] == "transition")
         empty = next(c for c in captures if c["metadata"]["sample_mode"] == "empty")
@@ -64,6 +71,8 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(c["metadata"]["sample_interval_ms"], 16)
         self.assertEqual(len(c["pawn_switches"]), 1)
         self.assertEqual(len([m for m in c["markers"] if m["data"]["label"] == "pawn_change"]), 1)
+        self.assertNotIn("data_value", c["event_counts"])
+        self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]["MainCameraActor.RootComponent.RelativeLocation.X"]["max"], 5)
         self.assertEqual(c["event_counts"]["hook"], 2)
         self.assertEqual(c["event_counts"]["marker"], 2)
         self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]
