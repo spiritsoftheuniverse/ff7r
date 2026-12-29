@@ -188,7 +188,7 @@ bind('F8', function()
     if started and not exported then log('export previous capture with F10 before starting another'); return end
     local prior_native=native:status()
     if prior_native=='exporting' then log('native export finishing; retry F8 shortly'); return end
-    if prior_native=='restore_failed' then log('native hook restoration failed; close game before recording again'); return end
+    if prior_native=='restore_failed' or prior_native=='restart_required' then log('native hook restoration failed; close game before recording again'); return end
     generation=generation+1
     local resolve_start=os.clock()
     resolve(); recorded_mode=mode; last_pawn=nil; scheduler_errors=0; perf={polls=0,clock_s=0,max_clock_s=0,resolve_clock_s=os.clock()-resolve_start,skipped_pending=0,max_queue_clock_s=0}

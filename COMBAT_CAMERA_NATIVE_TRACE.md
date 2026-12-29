@@ -1,3 +1,25 @@
+## Unified-capture evidence: paired switch-speed trial
+
+Audit of native_20261229-183353_058478_001.jsonl (upload, not committed):
+566 entries, all return RVA 0xD51048, candidate = state-0x218 = R14,
+all candidate vtable RVA 0x5B4B690, all duration 0.75. All 17 init
+pairs have pre flag 0 and post flag 1 with matching invocation/state/thread;
+post-init occurs 16.587–67.598 ms after a sampled D-pad edge.
+The pair is the camera trajectory initializer, not the earlier interpolation
+constructor. The first interpolator tick has already occurred at this point,
+so the expected duration is approximately 187.5 ms at 4× (not an exact
+wall-clock guarantee). The patch changes remaining proportionally, rather
+than resetting progress; the first tick runs at original speed.
+The observed vtable identity replaces the previously failing guessed
+alpha-getter-slot requirement for this specific caller.
+
+See README for the F8-only trial and restore status. No external controller.
+Run `py -3 tools\audit_switch_capture.py <original-native-jsonl>` to
+reproduce original evidence; run `g++ -std=c++11 tests/test_switch_speed.cpp -o test_switch_speed`
+and the executable for portable math tests. Native post-init readback
+and F10 restoration must still be validated in game. Timing remains
+in-memory until restored; a failed restore requires game restart.
+
 # Unified F8 recording (current default)
 
 Deploy once with `DEPLOY.ps1` while the game is closed. In battle press F8, play normally (switch, rotate, move), then F10. F9 is optional. No external runtime commands or experimental override. F8 again stops without exporting the Lua buffer; F10 exports it. Native export runs in a worker after restoration. Default 60 seconds, 16 ms Lua polling, 65,536 native events, 8,192 XInput changes. No guessed module identity gates recording. The 24 sites are the existing phase A, phase B and input-dispatch anchors; raw candidate bytes at state minus 0x218 are explicitly unverified. Capture includes QPC clock, pawn, camera transforms/FOV, input button changes when XInput is available, native counters/registers/transition snapshots. XInput is polled and may miss short presses or non-XInput controllers. Lua samples can miss clock snapshots or scheduler deadlines. Hooks modify code in process memory only; native inline-patch concurrency and Lua DLL loading still require Windows/game validation.

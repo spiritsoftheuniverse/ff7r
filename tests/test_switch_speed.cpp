@@ -1,0 +1,30 @@
+#include "../native_tracer/camera_switch_speed.h"
+#include <cassert>
+#include <cmath>
+#include <limits>
+using namespace camera_switch;
+int main() {
+    Timing before{.75f,.03347f,.03347f,.75f*(1-.03347f),1-.03347f}, after{};
+    assert(coherent(before));
+    assert(plan(before,4,after));
+    assert(after.duration==.1875f);
+    assert(after.remaining==before.remaining/4);
+    assert(after.progress==before.progress && after.progress_copy==before.progress_copy);
+    assert(after.normalized==before.normalized);
+    assert(coherent(after));
+    Timing unused{};
+    assert(!plan(after,4,unused)); // never divide twice
+    assert(!plan(before,1,unused));
+    assert(!plan(before,9,unused));
+    assert(restore(after,4,unused));
+    assert(unused.duration==.75f && near(unused.remaining,before.remaining,.00001f));
+    auto invalid=before; invalid.progress=.5f; assert(!plan(invalid,4,unused));
+    invalid=before; invalid.remaining=std::numeric_limits<float>::quiet_NaN();
+    assert(!plan(invalid,4,unused));
+    invalid=before; invalid.duration=.5f; assert(!plan(invalid,4,unused));
+    Timing done{.1875f,1,1,0,0}; assert(restore(done,4,unused) && unused.remaining==0);
+    // The next native step advances 4x without changing normalized progress.
+    float dt=.016f;
+    assert(near(dt*(1-before.progress)/after.remaining,
+                4*dt*(1-before.progress)/before.remaining,.00001f));
+}

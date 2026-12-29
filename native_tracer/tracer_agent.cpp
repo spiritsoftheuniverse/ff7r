@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <wincrypt.h>
 #include <xinput.h>
+#include "camera_switch_speed.h"
 
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS 0
@@ -172,6 +173,9 @@ struct TraceEvent {
     uint8_t snap[MAX_SNAP];
     uint64_t candidate_ptr;
     uint32_t candidate_len;
+    uint32_t speed_action; // 0 none, 1 applied, 2 already scaled, 3 rejected, 4 restored for unrelated init
+    uint32_t speed_before_duration, speed_before_remaining;
+    uint32_t speed_after_duration, speed_after_remaining;
     uint8_t candidate[72];
     uint8_t arg_data[MAX_ARG_SLOTS * 16];
 };
@@ -192,6 +196,8 @@ struct ThreadCounts {
     uint32_t inv_id;
     uint32_t has_state;
     uint64_t struct_ptr;
+    uint64_t speed_entry_module;
+    uint32_t speed_entry_invocation, speed_pre_invocation;
 };
 
 static ProbeCfg g_probes[MAX_PROBES];
@@ -253,6 +259,15 @@ struct InputEvent { uint64_t qpc; uint32_t index, connected, buttons; };
 static InputEvent g_inputs[8192];
 static uint32_t g_input_count = 0, g_input_dropped = 0, g_input_available = 0;
 static int g_experiment_allowed = 0;
+static uint32_t g_switch_speed = 1;
+static uint32_t g_switch_applied = 0, g_switch_already = 0, g_switch_rejected = 0;
+static uint32_t g_switch_restore = 0; // 0 not needed, 1 restored, 2 not safe, 3 game reset
+static uint64_t g_switch_module = 0;
+static uint32_t g_switch_tid = 0;
+static volatile LONG64 g_switch_input_qpc = 0;
+static uint64_t g_switch_consumed_qpc = 0;
+static uint64_t g_switch_identity = 0;
+static uint64_t g_switch_last_seen = 0;
 static int g_exp_active = 0;
 static uint32_t g_exp_orig_duration_bits = 0;
 static uint32_t g_exp_scaled_duration_bits = 0;
@@ -380,6 +395,7 @@ static ThreadCounts* thread_slot(uint32_t tid) {
         t->tid = tid; t->used = 1; t->total = 0;
         for (uint32_t p = 0; p < MAX_PROBES; p++) t->per_probe[p] = 0;
         t->inv_id = 0; t->has_state = 0; t->struct_ptr = 0;
+        t->speed_entry_module = 0; t->speed_entry_invocation = 0; t->speed_pre_invocation = 0;
         return t;
     }
     g_thread_overflow++;
@@ -463,8 +479,12 @@ static DWORD WINAPI clock_thread_proc(LPVOID param) {
                 uint32_t buttons = connected ? pad.Gamepad.wButtons : 0;
                 uint32_t key = buttons | (connected << 16);
                 if (key != prior[i]) {
+                    uint32_t old=prior[i];
                     prior[i] = key;
                     LARGE_INTEGER q; QueryPerformanceCounter(&q);
+                    if (connected && old!=0xffffffffu && (old & 0x10000u) &&
+                        (buttons & ~old & 0xCu))
+                        InterlockedExchange64(&g_switch_input_qpc,q.QuadPart);
                     if (g_input_count < 8192) {
                         InputEvent* e = &g_inputs[g_input_count++];
                         e->qpc = q.QuadPart; e->index = i; e->connected = connected; e->buttons = buttons;
@@ -694,6 +714,131 @@ static void exp_service(uint64_t state_ptr, uint64_t qpc, uint64_t base) {
     (void)qpc;
 }
 
+/* Embedded switch-speed trial: write only the two time fields on a paired
+   camera initialization in the captured caller, never through the external
+   experiment controller. Runtime identity is ASLR relative, not a heap VA. */
+static uint32_t speed_bits(float x) { uint32_t bits; memcpy(&bits, &x, 4); return bits; }
+static bool switch_read(uint64_t addr, void* dst, uint32_t len) {
+    SIZE_T got=0;
+    return range_readable(addr,len) && ReadProcessMemory(GetCurrentProcess(),
+        (LPCVOID)(uintptr_t)addr,dst,len,&got) && got==len;
+}
+static bool switch_identity(uint64_t module, uint64_t* identity) {
+    uint64_t base=(uint64_t)(uintptr_t)GetModuleHandleW(NULL), vt=0;
+    return module && switch_read(module,&vt,8) &&
+        vt==base+camera_switch::vtable_rva &&
+        switch_read(module+8,identity,8);
+}
+static bool switch_timing(uint64_t module, camera_switch::Timing& t) {
+    return switch_read(module+0x18,&t,sizeof(t));
+}
+static bool switch_write_pair(uint64_t module, const camera_switch::Timing& before,
+                              const camera_switch::Timing& after) {
+    // Both destinations must be writable before either store.
+    if (!range_writable(module+0x18,0x10)) return false;
+    camera_switch::Timing live;
+    if (!switch_timing(module,live) ||
+        speed_bits(live.duration)!=speed_bits(before.duration) ||
+        speed_bits(live.remaining)!=speed_bits(before.remaining) ||
+        speed_bits(live.progress)!=speed_bits(before.progress)) return false;
+    if (!exp_write_u32(module+0x18,speed_bits(after.duration))) return false;
+    if (!exp_write_u32(module+0x24,speed_bits(after.remaining))) {
+        exp_write_u32(module+0x18,speed_bits(before.duration));
+        return false;
+    }
+    if (switch_timing(module,live) &&
+        speed_bits(live.duration)==speed_bits(after.duration) &&
+        speed_bits(live.remaining)==speed_bits(after.remaining)) return true;
+    exp_write_u32(module+0x18,speed_bits(before.duration));
+    exp_write_u32(module+0x24,speed_bits(before.remaining));
+    return false;
+}
+static void switch_speed_event(ProbeCfg* pc, ThreadCounts* t, SavedFrame* f, TraceEvent& ev) {
+    using namespace camera_switch;
+    if (!g_embedded || g_switch_speed==1 || !t) return;
+    uint64_t base=(uint64_t)(uintptr_t)GetModuleHandleW(NULL);
+    if (pc->rva==entry_rva) {
+        t->speed_entry_module=0; t->speed_pre_invocation=0;
+        uint64_t identity=0;
+        if (ev.stack_top==base+caller_rva && f->rcx>state_offset &&
+            f->r14==f->rcx-state_offset && switch_identity(f->r14,&identity)) {
+            t->speed_entry_module=f->r14; t->speed_entry_invocation=ev.inv_id;
+            if (g_switch_module==f->r14 && g_switch_identity==identity && g_switch_tid==ev.tid)
+                g_switch_last_seen=ev.qpc;
+        }
+        return;
+    }
+    uint64_t module=t->speed_entry_module;
+    if (pc->rva==pre_init_rva) {
+        uint8_t flag=1;
+        if (module && t->speed_entry_invocation==ev.inv_id &&
+            f->rcx==module+state_offset && f->rbx==f->rcx &&
+            switch_read(f->rcx+0x90,&flag,1) && flag==0)
+            t->speed_pre_invocation=ev.inv_id;
+        return;
+    }
+    if (pc->rva!=post_init_rva) return;
+    uint32_t paired=t->speed_pre_invocation; t->speed_pre_invocation=0;
+    uint64_t identity=0;
+    uint8_t flag=0;
+    Timing before, after;
+    ev.speed_action=3;
+    uint64_t input_qpc=(uint64_t)InterlockedCompareExchange64(&g_switch_input_qpc,0,0);
+    bool fresh_input=input_qpc>g_switch_consumed_qpc && input_qpc<=ev.qpc &&
+                      ev.qpc-input_qpc<=g_qpc_freq/4;
+    if (module && paired && paired==ev.inv_id && f->rbx==module+state_offset &&
+        ev.struct_ptr==f->rbx && switch_read(f->rbx+0x90,&flag,1) && flag==1 &&
+        switch_identity(module,&identity) && switch_timing(module,before)) {
+        ev.speed_before_duration=speed_bits(before.duration);
+        ev.speed_before_remaining=speed_bits(before.remaining);
+        ev.speed_after_duration=ev.speed_before_duration;
+        ev.speed_after_remaining=ev.speed_before_remaining;
+        // Do not move ownership to a second live object or thread.
+        if (fresh_input && (!g_switch_module || (module==g_switch_module && identity==g_switch_identity &&
+                                 ev.tid==g_switch_tid))) {
+            g_switch_consumed_qpc=input_qpc;
+            if (plan(before,g_switch_speed,after) && switch_write_pair(module,before,after)) {
+                g_switch_module=module; g_switch_tid=ev.tid; g_switch_identity=identity;
+                g_switch_last_seen=ev.qpc;
+                ev.speed_action=1;
+                ev.speed_after_duration=speed_bits(after.duration);
+                ev.speed_after_remaining=speed_bits(after.remaining);
+            } else if (g_switch_module && coherent(before) &&
+                       before.duration==original_duration/float(g_switch_speed)) {
+                ev.speed_action=2;
+            }
+        } else if (!fresh_input && module==g_switch_module && identity==g_switch_identity &&
+                   ev.tid==g_switch_tid && restore(before,g_switch_speed,after) &&
+                   switch_write_pair(module,before,after)) {
+            ev.speed_action=4; // restore before an unrelated initialization
+            ev.speed_after_duration=speed_bits(after.duration);
+            ev.speed_after_remaining=speed_bits(after.remaining);
+        }
+        ev.candidate_ptr=module;
+        if (switch_read(module,ev.candidate,sizeof(ev.candidate))) ev.candidate_len=sizeof(ev.candidate);
+    }
+    if (ev.speed_action==1) ++g_switch_applied;
+    else if (ev.speed_action==2) ++g_switch_already;
+    else if (ev.speed_action==3) ++g_switch_rejected;
+}
+static void switch_speed_restore() {
+    using namespace camera_switch;
+    if (!g_switch_module) return;
+    uint64_t identity=0;
+    Timing before,after;
+    g_switch_restore=2;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (!g_switch_last_seen || (uint64_t)now.QuadPart-g_switch_last_seen>2*g_qpc_freq) return;
+    // F8/F10 are dispatched on the game thread. Fail closed if identity or
+    // current state changed; never chase a pointer from a previous process.
+    if (GetCurrentThreadId()!=g_switch_tid ||
+        !switch_identity(g_switch_module,&identity) || identity!=g_switch_identity ||
+        !switch_timing(g_switch_module,before)) return;
+    if (before.duration==original_duration) { g_switch_restore=3; return; }
+    if (restore(before,g_switch_speed,after) && switch_write_pair(g_switch_module,before,after))
+        g_switch_restore=1;
+}
+
 extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     if (!g_active || id >= g_probe_count || !g_events) return;
     LARGE_INTEGER qpc;
@@ -730,6 +875,8 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     ev.arg_count = 0;
     ev.struct_ptr = 0;
     ev.candidate_ptr = 0; ev.candidate_len = 0;
+    ev.speed_action=0; ev.speed_before_duration=0; ev.speed_before_remaining=0;
+    ev.speed_after_duration=0; ev.speed_after_remaining=0;
     for (uint32_t i = 0; i < 72; ++i) ev.candidate[i] = 0;
     for (uint32_t i = 0; i < MAX_SNAP; i++) ev.snap[i] = 0;
     for (uint32_t i = 0; i < MAX_ARG_SLOTS; i++) {
@@ -773,6 +920,7 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
         if (safe_read_bytes(ev.candidate_ptr, ev.candidate, sizeof(ev.candidate)))
             ev.candidate_len = sizeof(ev.candidate);
     }
+    switch_speed_event(pc,t,f,ev);
     if (g_experiment_allowed) {
         uint64_t image_base = (uint64_t)(uintptr_t)GetModuleHandleW(NULL);
         exp_service(state_ptr, ev.qpc, image_base);
@@ -917,7 +1065,7 @@ static int load_config(void) {
 
     g_probe_count = 0; g_capacity = 32768; g_out_path[0] = 0; g_sha256[0] = 0;
     g_profile[0] = 0; g_clock_path[0] = 0; g_pre_trigger = 0; g_has_trigger_probe = 0;
-    g_experiment_allowed = 0;
+    g_experiment_allowed = 0; g_switch_speed = 1;
     char* p = g_cfg_text;
     while (*p) {
         char* line = p;
@@ -942,6 +1090,11 @@ static int load_config(void) {
                 if (cap > MAX_EVENTS) cap = MAX_EVENTS;
                 g_capacity = cap;
             }
+        } else if (zstartswith(line, "switch_speed=")) {
+            uint32_t speed=0;
+            if (zlen(line+13)!=1 || !parse_dec_u32(line+13,&speed) ||
+                speed<1 || speed>camera_switch::max_multiplier) return 0;
+            g_switch_speed=speed;
         } else if (zstartswith(line, "allow_experiment=")) {
             uint32_t allowed = 0;
             if (parse_dec_u32(line + 17, &allowed)) g_experiment_allowed = allowed ? 1 : 0;
@@ -994,6 +1147,7 @@ static int load_config(void) {
         g_experiment_allowed = 0; g_pre_trigger = 0; g_has_trigger_probe = 0;
         for (uint32_t i = 0; i < g_probe_count; ++i) g_probes[i].flags &= ~PF_TRIGGER;
     }
+    if (!g_embedded && g_switch_speed!=1) return 0;
     if (!g_out_path[0] || !g_probe_count) return 0;
     return 1;
 }
@@ -1208,6 +1362,9 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
     }
     if (g_active || g_export_pending) { set_error("already running or exporting"); return 1; }
     if (!load_config()) { set_error("config load/parse failed"); return 2; }
+    g_switch_applied=0; g_switch_already=0; g_switch_rejected=0; g_switch_restore=0;
+    g_switch_module=0; g_switch_tid=0; g_switch_identity=0; g_switch_last_seen=0;
+    InterlockedExchange64(&g_switch_input_qpc,0); g_switch_consumed_qpc=0;
     g_exp_active = 0; g_exp_module = 0; g_exp_vtable = 0;
     g_exp_orig_duration_bits = 0; g_exp_scaled_duration_bits = 0; g_cmd_seq_seen = 0;
     clear_hook_metadata();
@@ -1271,6 +1428,7 @@ static int write_output(void) {
     ln_key_u64(&l, "pre_trigger_capacity", g_pre_capacity);
     ln_key_u64(&l, "trigger_mode", g_has_trigger_probe ? 1 : 0);
     ln_key_u64(&l, "probe_count", g_probe_count);
+    ln_key_u64(&l, "switch_speed", g_switch_speed);
     ln_char(&l, ','); ln_qstr(&l, "probes"); ln_str(&l, ":[");
     for (uint32_t i = 0; i < g_probe_count; i++) {
         if (i) ln_char(&l, ',');
@@ -1325,6 +1483,13 @@ static int write_output(void) {
             ln_char(&l, ','); ln_qstr(&l, "snapshot"); ln_char(&l, ':');
             ln_char(&l, '"'); ln_hex_bytes(&l, e->snap, e->snap_len); ln_char(&l, '"');
         }
+        if (e->speed_action) {
+            ln_key_u64(&l,"switch_speed_action",e->speed_action);
+            ln_key_hex(&l,"speed_before_duration_bits",e->speed_before_duration);
+            ln_key_hex(&l,"speed_before_remaining_bits",e->speed_before_remaining);
+            ln_key_hex(&l,"speed_after_duration_bits",e->speed_after_duration);
+            ln_key_hex(&l,"speed_after_remaining_bits",e->speed_after_remaining);
+        }
         if (e->candidate_len) {
             ln_key_hex(&l, "unverified_candidate_ptr", e->candidate_ptr);
             ln_str(&l, ",\"unverified_candidate_hex\":\"");
@@ -1377,6 +1542,10 @@ static int write_output(void) {
     ln_reset(&l);
     ln_str(&l, "{\"kind\":\"footer\"");
     ln_key_u64(&l, "events_written", g_count);
+    ln_key_u64(&l,"switch_speed_applied",g_switch_applied);
+    ln_key_u64(&l,"switch_speed_already",g_switch_already);
+    ln_key_u64(&l,"switch_speed_rejected",g_switch_rejected);
+    ln_key_u64(&l,"switch_speed_restore",g_switch_restore);
     ln_key_u64(&l, "input_events", g_input_count);
     ln_key_u64(&l, "input_dropped", g_input_dropped);
     ln_key_u64(&l, "xinput_available", g_input_available);
@@ -1423,6 +1592,7 @@ static uint32_t stop_recording(void) {
         if (g_ctl_view) *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ACTIVE) = 0;
     }
     EnterCriticalSection(&g_cs);
+    switch_speed_restore();
     LeaveCriticalSection(&g_cs);
     restore_all();
     LARGE_INTEGER q;
@@ -1501,7 +1671,7 @@ static int embedded_fingerprint(void) {
 }
 static DWORD WINAPI embedded_export(void*) {
     uint32_t result = finish_output();
-    embedded_status(result ? "export_failed" : "exported");
+    embedded_status(result ? "export_failed" : (g_switch_restore==2 ? "restart_required" : "exported"));
     InterlockedExchange(&g_export_pending, 0);
     return result;
 }
@@ -1509,6 +1679,7 @@ extern "C" __declspec(dllexport) int UnrealProbeRecordingStart(void*) {
     if (!adjacent(g_request_path, L"unified.request.txt") ||
         !adjacent(g_status_path, L"unified.status.txt")) return 0;
     if (g_active || g_export_pending) { embedded_status("busy"); return 0; }
+    if (g_switch_restore==2) { embedded_status("restart_required"); return 0; }
     if (!embedded_fingerprint()) { embedded_status("fingerprint_failed"); return 0; }
     // Pin the DLL; stale callbacks must never enter an unloaded DLL.
     HMODULE pinned;

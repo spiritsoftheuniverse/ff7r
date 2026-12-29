@@ -7,6 +7,7 @@ param(
     [ValidateRange(16,1000)][int]$IntervalMs = 16,
     [ValidateRange(1,120)][int]$DurationSeconds = 60,
     [switch]$LuaOnly,
+    [ValidateRange(1,8)][int]$SwitchSpeed = 4,
     [switch]$LeaderProbe,
     [string[]]$ExtraHook = @(),
     [string]$CameraClass = 'EndPlayerCameraManager',
@@ -81,7 +82,7 @@ try {
         New-Item -ItemType Directory -Path $native | Out-Null
         $exe = Join-Path (Split-Path $UE4SSRoot -Parent) 'ff7rebirth_.exe'
         # Validate before replacing the previous installation.
-        & py -3 (Join-Path $PSScriptRoot 'tools\unified_config.py') --exe $exe --out (Join-Path $native 'unified.template.txt')
+        & py -3 (Join-Path $PSScriptRoot 'tools\unified_config.py') --exe $exe --out (Join-Path $native 'unified.template.txt') --switch-speed $SwitchSpeed
         if ($LASTEXITCODE -ne 0) { throw 'Native probe validation failed; existing installation unchanged.' }
         & (Join-Path $PSScriptRoot 'native_tracer\build.ps1')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'native_tracer\build\UnrealProbeNativeTracer.dll') -Destination $native
@@ -103,4 +104,5 @@ try {
 }
 Write-Host "Installed $target"
 Write-Host "Captures: $abs"
+if (!$LuaOnly) { Write-Host "F8 camera-switch trial: ${SwitchSpeed}x; F10 stops/restores and exports." }
 Write-Host 'No mods.txt, PAKs, saves or other mods changed. Restart the game.'

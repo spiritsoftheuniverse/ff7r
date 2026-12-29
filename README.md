@@ -1,3 +1,32 @@
+## Experimental 4× combat switch camera (F8 trial)
+
+Close Rebirth, pull main and deploy with:
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+powershell -NoProfile -ExecutionPolicy Bypass -File .\DEPLOY.ps1 -SwitchSpeed 4
+```
+Enter battle, press F8, switch characters with D-pad left/right, then press F10 promptly (within two seconds of the last switch).
+The trial is active only during the native recording (default 60 seconds);
+it is deliberately not an always-on mod until verified in-game.
+`-SwitchSpeed 1` is the unchanged diagnostic baseline; integers 2–8 are
+supported. No external controller or experiment handshake is needed. Only
+the 0.75-second duration and corresponding remaining time are changed,
+at the paired transition initialization. Normalized progress, easing,
+spatial offsets and game assets are untouched. A fresh sampled XInput
+D-pad edge is required, so keyboard/non-XInput switches may be skipped.
+The specific combat caller is supported by capture, not a universal
+battle-state predicate; do not use the trial outside battle yet.
+
+Send matching native/capture JSONL files. The native header reports
+`switch_speed`; each initialization logs `switch_speed_action` (1 applied,
+2 already scaled, 3 rejected, 4 restored before unrelated initialization)
+and before/after float bits. Footer `switch_speed_restore`: 0 no change,
+1 restored, 2 unsafe (restart game), 3 game already restored original.
+If the native status says `restart_required`, close the game before
+another trial. No saved bytes or assets are changed. The Windows DLL and
+in-game behavior must be checked on the user's machine.
+
 # UnrealProbe — FF7 Rebirth
 A reusable UE4SS runtime diagnostic framework (no gameplay-value writes). Initial profile:
 battle-camera movement and character switching in Final Fantasy VII Rebirth.
@@ -19,9 +48,9 @@ If the local directory is empty, clone first:
 git clone https://github.com/spiritsoftheuniverse/ff7r.git F:\dev\ff7r
 ```
 
-**Default recording workflow:** launch the game, enter combat, press **F8**, play normally and switch characters, then press **F10** to stop and export (or F8 to stop first). No external process reader, PID, live-context wait, F6/F7 or experiment command is required. Each recording is capped at 60 seconds by default. Native and Lua files share the same capture ID; wait for the native footer before uploading them.
+**Default recording workflow (see trial above):** launch the game, enter combat, press **F8**, play normally and switch characters, then press **F10** to stop and export (or F8 to stop first). No external process reader, PID, live-context wait, F6/F7 or experiment command is required. Each recording is capped at 60 seconds by default. Native and Lua files share the same capture ID; wait for the native footer before uploading them.
 
-Deployment builds the native DLL locally and validates all 24 probe sites against the pinned executable (requires the existing LLVM/Windows SDK and Python capstone). Native functions are loaded via Lua `package.loadlib`; if unavailable or validation fails, the Lua log explicitly reports native failure rather than claiming a complete capture. `-LuaOnly` explicitly disables native deployment. Native hooks temporarily patch executable memory and restore it on stop; no camera values are written. Do not run the legacy external tracer or experiment concurrently. Native support in the installed UE4SS build and live hook behavior must be verified locally.
+Deployment builds the native DLL locally and validates all 24 probe sites against the pinned executable (requires the existing LLVM/Windows SDK and Python capstone). Native functions are loaded via Lua `package.loadlib`; if unavailable or validation fails, the Lua log explicitly reports native failure rather than claiming a complete capture. `-LuaOnly` explicitly disables native deployment. Native hooks temporarily patch executable memory and restore it on stop; with `-SwitchSpeed 1` no camera values are written. Do not run the legacy external tracer or experiment concurrently. Native support in the installed UE4SS build and live hook behavior must be verified locally.
 
 Close the game before deployment or removal. DEPLOY stages the mod, checks
 an ownership marker before replacing an existing installation, enables it using
