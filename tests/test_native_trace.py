@@ -141,7 +141,7 @@ class NativeTraceValidationTest(unittest.TestCase):
     def test_invalid_winerror_handler_catches_oserror(self):
         original = NT.cmd_validate
         def boom(args):
-            raise __import__("ctypes").WinError(5)
+            raise getattr(__import__("ctypes"), "WinError", OSError)(5)
         NT.cmd_validate = boom
         try:
             rc = NT.main(["validate", "--exe", str(EXE)])

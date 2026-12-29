@@ -5,7 +5,8 @@ param(
     [string]$SdkPlan = '',
     [ValidateSet('transition','minimal','empty','full')][string]$SampleMode = 'transition',
     [ValidateRange(16,1000)][int]$IntervalMs = 16,
-    [ValidateRange(1,120)][int]$DurationSeconds = 20,
+    [ValidateRange(1,120)][int]$DurationSeconds = 60,
+    [switch]$LuaOnly,
     [switch]$LeaderProbe,
     [string[]]$ExtraHook = @(),
     [string]$CameraClass = 'EndPlayerCameraManager',
@@ -51,11 +52,14 @@ if ($SdkPlan) {
     if (!(Test-Path -LiteralPath $SdkPlan -PathType Leaf) -or (Get-Item -LiteralPath $SdkPlan).Length -gt 65536) { throw 'SDK plan must be a file of at most 64 KiB.' }
     $planConfig = LuaString ((Join-Path $targetAbs 'Scripts\sdk_plan.tsv').Replace('\','/'))
 }
+$nativeConfig = 'nil'
+if (!$LuaOnly) { $nativeConfig = LuaString ((Join-Path $targetAbs 'Native').Replace('\','/')) }
 $hooks = ($ExtraHook | ForEach-Object { LuaString $_ }) -join ', '
 $config = @"
 return {
     capture_dir = $(LuaString ($abs.Replace('\','/'))),
     profile = "profiles.rebirth_camera",
+    native_root = $nativeConfig,
     sample_mode = "$SampleMode",
     interval_ms = $IntervalMs,
     duration_s = $DurationSeconds,
@@ -72,6 +76,16 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $source 'Scripts') -Destination $stage -Recurse
     Copy-Item -LiteralPath (Join-Path $source 'enabled.txt') -Destination $stage
+    if (!$LuaOnly) {
+        $native = Join-Path $stage 'Native'
+        New-Item -ItemType Directory -Path $native | Out-Null
+        $exe = Join-Path (Split-Path $UE4SSRoot -Parent) 'ff7rebirth_.exe'
+        # Validate before replacing the previous installation.
+        & py -3 (Join-Path $PSScriptRoot 'tools\unified_config.py') --exe $exe --out (Join-Path $native 'unified.template.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Native probe validation failed; existing installation unchanged.' }
+        & (Join-Path $PSScriptRoot 'native_tracer\build.ps1')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'native_tracer\build\UnrealProbeNativeTracer.dll') -Destination $native
+    }
     if ($SdkPlan) { Copy-Item -LiteralPath $SdkPlan -Destination (Join-Path $stage 'Scripts\sdk_plan.tsv') }
     [IO.File]::WriteAllText((Join-Path $stage 'Scripts\local_config.lua'), $config, (New-Object Text.UTF8Encoding($false)))
     [IO.File]::WriteAllText((Join-Path $stage '.unrealprobe-owner'), $owner)

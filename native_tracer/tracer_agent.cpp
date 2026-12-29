@@ -5,6 +5,8 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdint.h>
+#include <wincrypt.h>
+#include <xinput.h>
 
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS 0
@@ -168,6 +170,9 @@ struct TraceEvent {
     uint64_t struct_ptr;
     uint64_t arg_ptr[MAX_ARG_SLOTS];
     uint8_t snap[MAX_SNAP];
+    uint64_t candidate_ptr;
+    uint32_t candidate_len;
+    uint8_t candidate[72];
     uint8_t arg_data[MAX_ARG_SLOTS * 16];
 };
 
@@ -239,6 +244,14 @@ static char g_cfg_text[65536];
 static HANDLE g_ctl_handle = 0;
 static uint8_t* g_ctl_view = 0;
 static int g_init_error = 0;
+static HMODULE g_self = 0;
+static int g_embedded = 0;
+static volatile LONG g_export_pending = 0;
+static wchar_t g_request_path[520], g_status_path[520];
+static uint8_t g_hash_buffer[65536];
+struct InputEvent { uint64_t qpc; uint32_t index, connected, buttons; };
+static InputEvent g_inputs[8192];
+static uint32_t g_input_count = 0, g_input_dropped = 0, g_input_available = 0;
 static int g_experiment_allowed = 0;
 static int g_exp_active = 0;
 static uint32_t g_exp_orig_duration_bits = 0;
@@ -435,10 +448,33 @@ static DWORD WINAPI clock_thread_proc(LPVOID param) {
         end = (PTime)(void*)GetProcAddress(winmm, "timeEndPeriod");
         if (begin) begin(1);
     }
+    HMODULE xi = g_embedded ? LoadLibraryExW(L"xinput1_4.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32) : 0;
+    typedef DWORD (WINAPI *GetPad)(DWORD, XINPUT_STATE*);
+    GetPad get_pad = xi ? (GetPad)(void*)GetProcAddress(xi, "XInputGetState") : 0;
+    g_input_available = get_pad ? 1 : 0;
+    uint32_t prior[4] = {0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu};
+    uint32_t ticks = 0;
     while (!g_clock_stop) {
         clock_tick();
+        if (get_pad && (ticks++ % 8 == 0)) {
+            for (DWORD i = 0; i < 4; ++i) {
+                XINPUT_STATE pad;
+                uint32_t connected = get_pad(i, &pad) == ERROR_SUCCESS;
+                uint32_t buttons = connected ? pad.Gamepad.wButtons : 0;
+                uint32_t key = buttons | (connected << 16);
+                if (key != prior[i]) {
+                    prior[i] = key;
+                    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+                    if (g_input_count < 8192) {
+                        InputEvent* e = &g_inputs[g_input_count++];
+                        e->qpc = q.QuadPart; e->index = i; e->connected = connected; e->buttons = buttons;
+                    } else ++g_input_dropped;
+                }
+            }
+        }
         Sleep(1);
     }
+    if (xi) FreeLibrary(xi);
     clock_tick();
     if (end) end(1);
     if (winmm) FreeLibrary(winmm);
@@ -667,6 +703,7 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     uint64_t orig_rsp = (uint64_t)frame_ptr + 0xE8;
     uint64_t stack_top = *(volatile uint64_t*)orig_rsp;
     EnterCriticalSection(&g_cs);
+    if (!g_active) { LeaveCriticalSection(&g_cs); return; }
     g_attempted++;
     g_probe_total[id]++;
     ThreadCounts* t = thread_slot(tid);
@@ -692,6 +729,8 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     ev.snap_off = pc->snap_off;
     ev.arg_count = 0;
     ev.struct_ptr = 0;
+    ev.candidate_ptr = 0; ev.candidate_len = 0;
+    for (uint32_t i = 0; i < 72; ++i) ev.candidate[i] = 0;
     for (uint32_t i = 0; i < MAX_SNAP; i++) ev.snap[i] = 0;
     for (uint32_t i = 0; i < MAX_ARG_SLOTS; i++) {
         ev.arg_len[i] = 0; ev.arg_ptr[i] = 0;
@@ -728,6 +767,12 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     ev.inv_id = inv_id;
     ev.struct_ptr = state_ptr;
 
+    if (g_embedded && pc->rva == 0x1384A40 && f->rcx > 0x218) {
+        // Candidate only: no assumed vtable, no pointer chase and no writes.
+        ev.candidate_ptr = f->rcx - 0x218;
+        if (safe_read_bytes(ev.candidate_ptr, ev.candidate, sizeof(ev.candidate)))
+            ev.candidate_len = sizeof(ev.candidate);
+    }
     if (g_experiment_allowed) {
         uint64_t image_base = (uint64_t)(uintptr_t)GetModuleHandleW(NULL);
         exp_service(state_ptr, ev.qpc, image_base);
@@ -785,7 +830,7 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
 /* JSON line writer                                                    */
 /* ------------------------------------------------------------------ */
 struct Line {
-    char buf[2048];
+    char buf[16384];
     uint32_t len;
 };
 static void ln_reset(Line* l) { l->len = 0; }
@@ -845,6 +890,7 @@ static int write_line(HANDLE h, Line* l) {
 /* Config parsing                                                      */
 /* ------------------------------------------------------------------ */
 static int load_config(void) {
+    if (!g_embedded) {
     g_cfg_path[0] = 0;
     if (!g_ctl_view) open_control();
     if (!g_ctl_view) return 0;
@@ -854,6 +900,11 @@ static int load_config(void) {
     uint32_t i = 0;
     while (i + 1 < CTL_CONFIG_CHARS && src[i]) { g_cfg_path[i] = src[i]; i++; }
     g_cfg_path[i] = 0;
+    } else {
+        uint32_t i = 0;
+        while (i + 1 < CTL_CONFIG_CHARS && g_request_path[i]) { g_cfg_path[i] = g_request_path[i]; ++i; }
+        g_cfg_path[i] = 0;
+    }
     if (!g_cfg_path[0]) return 0;
     HANDLE h = CreateFileW(g_cfg_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -937,6 +988,11 @@ static int load_config(void) {
             pc->expected_len = pc->steal_len;
             g_probe_count++;
         }
+    }
+    if (g_embedded) {
+        if (zcmp(g_profile, "unified") || g_probe_count != 24 || !g_clock_path[0]) return 0;
+        g_experiment_allowed = 0; g_pre_trigger = 0; g_has_trigger_probe = 0;
+        for (uint32_t i = 0; i < g_probe_count; ++i) g_probes[i].flags &= ~PF_TRIGGER;
     }
     if (!g_out_path[0] || !g_probe_count) return 0;
     return 1;
@@ -1150,7 +1206,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
             while (!g_cs_ready) Sleep(0);
         }
     }
-    if (g_active) { set_error("already running"); return 1; }
+    if (g_active || g_export_pending) { set_error("already running or exporting"); return 1; }
     if (!load_config()) { set_error("config load/parse failed"); return 2; }
     g_exp_active = 0; g_exp_module = 0; g_exp_vtable = 0;
     g_exp_orig_duration_bits = 0; g_exp_scaled_duration_bits = 0; g_cmd_seq_seen = 0;
@@ -1162,6 +1218,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
             g_experiment_allowed ? 1u : 0u;
     }
     if (g_events) { VirtualFree(g_events, 0, MEM_RELEASE); g_events = 0; }
+    g_input_count = 0; g_input_dropped = 0; g_input_available = 0;
     g_count = 0; g_dropped = 0; g_attempted = 0; g_thread_count = 0; g_thread_overflow = 0;
     for (uint32_t i = 0; i < MAX_PROBES; i++) { g_probe_total[i] = 0; g_patched[i] = 0; }
     g_pre_capacity = 0; g_pre_count = 0; g_pre_head = 0; g_pre_dropped = 0;
@@ -1196,9 +1253,9 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
 /* Export: stop, restore and write JSONL                               */
 /* ------------------------------------------------------------------ */
 static int write_output(void) {
-    HANDLE h = CreateFileW(g_out_path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    HANDLE h = CreateFileW(g_out_path, GENERIC_WRITE, 0, 0, g_embedded ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    Line l;
+    static Line l;
     int ok = 1;
     /* header */
     ln_reset(&l);
@@ -1268,6 +1325,11 @@ static int write_output(void) {
             ln_char(&l, ','); ln_qstr(&l, "snapshot"); ln_char(&l, ':');
             ln_char(&l, '"'); ln_hex_bytes(&l, e->snap, e->snap_len); ln_char(&l, '"');
         }
+        if (e->candidate_len) {
+            ln_key_hex(&l, "unverified_candidate_ptr", e->candidate_ptr);
+            ln_str(&l, ",\"unverified_candidate_hex\":\"");
+            ln_hex_bytes(&l, e->candidate, e->candidate_len); ln_char(&l, '"');
+        }
         if (e->arg_count >= 3) {
             const char* names[3] = {"arg_rdx", "arg_r8", "arg_r9"};
             for (int a = 0; a < 3; a++) {
@@ -1284,6 +1346,13 @@ static int write_output(void) {
         }
         ln_char(&l, '}');
         ok = ok && write_line(h, &l);
+    }
+    for (uint32_t i = 0; ok && i < g_input_count; ++i) {
+        InputEvent* e = &g_inputs[i];
+        ln_reset(&l); ln_str(&l, "{\"kind\":\"input\"");
+        ln_key_u64(&l, "qpc", e->qpc); ln_key_u64(&l, "pad", e->index);
+        ln_key_u64(&l, "connected", e->connected); ln_key_u64(&l, "buttons", e->buttons);
+        ln_char(&l, '}'); ok = ok && write_line(h, &l);
     }
     for (uint32_t i = 0; ok && i < g_probe_count; i++) {
         ln_reset(&l);
@@ -1308,6 +1377,9 @@ static int write_output(void) {
     ln_reset(&l);
     ln_str(&l, "{\"kind\":\"footer\"");
     ln_key_u64(&l, "events_written", g_count);
+    ln_key_u64(&l, "input_events", g_input_count);
+    ln_key_u64(&l, "input_dropped", g_input_dropped);
+    ln_key_u64(&l, "xinput_available", g_input_available);
     ln_key_u64(&l, "events_dropped_capacity", g_dropped);
     ln_key_u64(&l, "attempted", g_attempted);
     ln_key_u64(&l, "triggered", g_triggered);
@@ -1327,8 +1399,7 @@ static int write_output(void) {
     return ok;
 }
 
-extern "C" __declspec(dllexport) uint32_t __stdcall TracerStopAndWrite(void* unused) {
-    (void)unused;
+static uint32_t stop_recording(void) {
     if (!g_active) { set_error("not running"); return 1; }
     InterlockedExchange((volatile LONG*)&g_active, 0);
     if (g_experiment_allowed && g_exp_active && g_exp_module) {
@@ -1351,17 +1422,32 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStopAndWrite(void* unu
         g_exp_active = 0;
         if (g_ctl_view) *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ACTIVE) = 0;
     }
+    EnterCriticalSection(&g_cs);
+    LeaveCriticalSection(&g_cs);
     restore_all();
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
     g_end_qpc = (uint64_t)q.QuadPart;
     now_filetime(&g_end_ft);
     stop_clock();
+    for (uint32_t i = 0; i < g_probe_count; ++i) {
+        uint8_t* site = (uint8_t*)GetModuleHandleW(NULL) + g_probes[i].rva;
+        for (uint32_t b = 0; b < g_probes[i].steal_len; ++b)
+            if (site[b] != g_probes[i].expected[b]) { set_error("restore verification failed"); return 3; }
+    }
+    return 0;
+}
+static uint32_t finish_output(void) {
     if (!write_output()) { set_error("output write failed"); return 2; }
     if (g_pre_events) { VirtualFree(g_pre_events, 0, MEM_RELEASE); g_pre_events = 0; g_pre_capacity = 0; }
     set_error("");
     set_status(STATUS_STOPPED);
     return 0;
+}
+
+extern "C" __declspec(dllexport) uint32_t __stdcall TracerStopAndWrite(void*) {
+    uint32_t result = stop_recording();
+    return result ? result : finish_output();
 }
 
 extern "C" __declspec(dllexport) uint32_t __stdcall TracerGetState(void* unused) {
@@ -1370,13 +1456,91 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerGetState(void* unused)
     return *(volatile uint32_t*)(g_ctl_view + CTL_OFF_STATUS);
 }
 
+// Embedded Lua entrypoints use a tiny file handshake, avoiding dependency on
+// a particular UE4SS Lua C ABI beyond the standard lua_CFunction convention.
+static int adjacent(wchar_t* path, const wchar_t* filename) {
+    DWORD n = GetModuleFileNameW(g_self, path, 520);
+    if (!n || n >= 520) return 0;
+    while (n && path[n-1] != L'\\') --n;
+    uint32_t i = 0;
+    while (filename[i] && n + 1 < 512) path[n++] = filename[i++];
+    path[n] = 0;
+    return !filename[i];
+}
+static void embedded_status(const char* value) {
+    HANDLE h = CreateFileW(g_status_path, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written; WriteFile(h, value, zlen(value), &written, 0); CloseHandle(h);
+    }
+}
+static int embedded_fingerprint(void) {
+    static const char expected[] = "752807180c4ed919667ff0ec163046410187e873888dd75248e78aaa72e363dc";
+    wchar_t path[520];
+    DWORD n = GetModuleFileNameW(0, path, 520);
+    if (!n || n >= 520) return 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    HCRYPTPROV prov = 0; HCRYPTHASH hash = 0;
+    int ok = CryptAcquireContextW(&prov, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)
+        && CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash);
+    while (ok) {
+        DWORD got = 0;
+        if (!ReadFile(f, g_hash_buffer, sizeof(g_hash_buffer), &got, 0)) { ok = 0; break; }
+        if (!got) break;
+        if (!CryptHashData(hash, g_hash_buffer, got, 0)) ok = 0;
+    }
+    BYTE digest[32]; DWORD len = 32;
+    if (ok) ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &len, 0) && len == 32;
+    if (ok) for (uint32_t i = 0; i < 32; ++i)
+        if (digest[i] != (hexval(expected[2*i])*16 + hexval(expected[2*i+1]))) ok = 0;
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    CloseHandle(f);
+    return ok;
+}
+static DWORD WINAPI embedded_export(void*) {
+    uint32_t result = finish_output();
+    embedded_status(result ? "export_failed" : "exported");
+    InterlockedExchange(&g_export_pending, 0);
+    return result;
+}
+extern "C" __declspec(dllexport) int UnrealProbeRecordingStart(void*) {
+    if (!adjacent(g_request_path, L"unified.request.txt") ||
+        !adjacent(g_status_path, L"unified.status.txt")) return 0;
+    if (g_active || g_export_pending) { embedded_status("busy"); return 0; }
+    if (!embedded_fingerprint()) { embedded_status("fingerprint_failed"); return 0; }
+    // Pin the DLL; stale callbacks must never enter an unloaded DLL.
+    HMODULE pinned;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)(uintptr_t)&UnrealProbeRecordingStart, &pinned)) {
+        embedded_status("pin_failed"); return 0;
+    }
+    g_embedded = 1;
+    uint32_t result = TracerStart(0);
+    embedded_status(result ? "start_failed" : "recording");
+    return 0;
+}
+extern "C" __declspec(dllexport) int UnrealProbeRecordingStop(void*) {
+    if (!g_embedded || !g_active) return 0;
+    uint32_t result = stop_recording();
+    if (result) { embedded_status("restore_failed"); return 0; }
+    InterlockedExchange(&g_export_pending, 1);
+    embedded_status("exporting");
+    HANDLE worker = CreateThread(0, 0, embedded_export, 0, 0, 0);
+    if (worker) CloseHandle(worker);
+    else { embedded_status("export_failed"); InterlockedExchange(&g_export_pending, 0); }
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = hinst;
         DisableThreadLibraryCalls(hinst);
         open_control();
     } else if (reason == DLL_PROCESS_DETACH) {
-        stop_clock();
+        if (!reserved) stop_clock();
         if (g_ctl_view) { UnmapViewOfFile(g_ctl_view); g_ctl_view = 0; }
         if (g_ctl_handle) { CloseHandle(g_ctl_handle); g_ctl_handle = 0; }
     }

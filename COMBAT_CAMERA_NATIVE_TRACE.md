@@ -1,3 +1,17 @@
+# Unified F8 recording (current default)
+
+Deploy once with `DEPLOY.ps1` while the game is closed. In battle press F8, play normally (switch, rotate, move), then F10. F9 is optional. No external runtime commands or experimental override. F8 again stops without exporting the Lua buffer; F10 exports it. Native export runs in a worker after restoration. Default 60 seconds, 16 ms Lua polling, 65,536 native events, 8,192 XInput changes. No guessed module identity gates recording. The 24 sites are the existing phase A, phase B and input-dispatch anchors; raw candidate bytes at state minus 0x218 are explicitly unverified. Capture includes QPC clock, pawn, camera transforms/FOV, input button changes when XInput is available, native counters/registers/transition snapshots. XInput is polled and may miss short presses or non-XInput controllers. Lua samples can miss clock snapshots or scheduler deadlines. Hooks modify code in process memory only; native inline-patch concurrency and Lua DLL loading still require Windows/game validation.
+
+Files: `capture_<id>.jsonl`, `native_<id>.jsonl`, `clock_<id>.bin`. Send the two JSONL files with matching IDs plus the game UE4SS log if native status is not recording/exported. Analyze offline:
+
+```powershell
+py -3 .\tools\analyze_unified.py (Get-ChildItem .\captures\capture_*.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+```
+
+Existing experimental tooling remains for historical reproducibility only; it is not used by the unified workflow.
+
+---
+
 # Native combat camera execution trace (Phase A + Phase B)
 
 ## Executable fingerprint

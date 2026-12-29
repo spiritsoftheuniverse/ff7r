@@ -237,3 +237,9 @@ PHASE_B_INPUT_PROBES = [
 ]
 
 PROFILES["phase_b_input"] = PHASE_B_INPUT_PROBES
+
+# Unified capture: independent of leader input or experimental module identity.
+UNIFIED_PROBES = [dict(p, flags=p.get("flags", 0) & ~FLAG_TRIGGER)
+                  for p in PHASE_B_PROBES + PHASE_B_INPUT_PROBES[:4] + PROBES]
+UNIFIED_PROBES[8]["flags"] &= ~FLAG_START_INVOCATION
+PROFILES["unified"] = UNIFIED_PROBES

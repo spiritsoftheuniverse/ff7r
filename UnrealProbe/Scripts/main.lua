@@ -4,6 +4,7 @@ local Leader = require('probe.leader')
 local Recorder = require('probe.recorder')
 local Hooks = require('probe.hooks')
 local Clock = require('probe.clock')
+local Native = require('probe.native')
 local array = require('probe.json').array
 local ok, config = pcall(require, 'local_config')
 if not ok or type(config) ~= 'table' or type(config.capture_dir) ~= 'string' then
@@ -25,7 +26,7 @@ local scheduler_errors=0
 local leader, capture_id
 local cached = {}
 local perf = {polls=0, clock_s=0, max_clock_s=0}
-local transition = {BlendTimeToGo=true,['CameraCachePrivate.TimeStamp']=true,['ViewTarget.Target']=true,['PendingViewTarget.Target']=true,['PendingViewTarget.POV.Location.X']=true,['PendingViewTarget.POV.Location.Y']=true,['PendingViewTarget.POV.Location.Z']=true,['BlendParams.BlendTime']=true,['BlendParams.BlendExp']=true,['BlendParams.BlendFunction']=true}
+local transition = {['CameraCachePrivate.POV.FOV']=true,BlendTimeToGo=true,['CameraCachePrivate.TimeStamp']=true,['ViewTarget.Target']=true,['PendingViewTarget.Target']=true,['PendingViewTarget.POV.Location.X']=true,['PendingViewTarget.POV.Location.Y']=true,['PendingViewTarget.POV.Location.Z']=true,['BlendParams.BlendTime']=true,['BlendParams.BlendExp']=true,['BlendParams.BlendFunction']=true}
 local minimal = {['CameraCachePrivate.POV.Location.X']=true,['CameraCachePrivate.POV.Location.Y']=true,['CameraCachePrivate.POV.Location.Z']=true,['CameraCachePrivate.POV.Rotation.Yaw']=true,['Pawn']=true}
 if config.sample_classes then
     for _, spec in ipairs(profile.samples) do
@@ -39,15 +40,17 @@ if config.sample_classes then
         end
     end
 end
-local capture = Recorder.new(6000, 8*1024*1024, 16384, true)
+local capture = Recorder.new(20000, 32*1024*1024, 16384, true)
 local discovery = Recorder.new(600, 4*1024*1024, 65536)
 local marker, serial, pending, sample_index = 0, 0, false, 0
 local capture_hooks, started, generation, exported = array(), nil, 0, false
 local capture_hook_status = array()
 local function log(msg) print('[UnrealProbe] '..msg..'\n') end
 local function emit(kind,data) capture:add(kind,data) end
+local native = Native.new(config)
 local function native_clock()
-    return Clock.read(config.capture_dir..'/native_clock_shared.bin')
+    if native.clock and native.state=='recording' then return Clock.read(native.clock) end
+    if not config.native_root then return Clock.read(config.capture_dir..'/native_clock_shared.bin') end
 end
 local tracer = Hooks.new(emit, 12, 8, function()
     return capture.active
@@ -64,10 +67,11 @@ local function export(r, label, meta)
     serial=serial+1
     local name = string.format('%s_%s_%06d_%03d.jsonl', label, os.date('%Y%m%d-%H%M%S'),
         math.floor((os.clock()%1000)*1000), serial)
+    if label=='capture' and capture_id then name='capture_'..capture_id..'.jsonl' end
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'camera-data-v10'
-    meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; marker/recording_start native_clock carries shared tracer QPC+UTC timebase when present; sequence is canonical'
+    meta.probe_revision = 'unified-f8-v1'
+    meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sample/marker native_clock carries shared tracer QPC+UTC timebase when present; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
     return saved
@@ -98,8 +102,9 @@ local function sample()
     local t=os.clock()
     sample_index=sample_index+1
     local pawn_changed=false
+    local clock=native_clock()
     for _,entry in ipairs(cached) do
-        local row={requested_class=entry.class,resolution=entry.method,sample_index=sample_index,fields={},missing=array()}
+        local row={requested_class=entry.class,resolution=entry.method,sample_index=sample_index,native_clock=clock,fields={},missing=array()}
         if entry.name and R.valid(entry.obj) then
             row.object=entry.name
             local memo={}
@@ -129,7 +134,7 @@ local function sample()
             if last_pawn and pawn~=last_pawn then
                 marker=marker+1
                 pawn_changed=true
-                emit('marker',{label='pawn_change',index=marker,from=last_pawn,to=pawn,sample_index=sample_index,native_clock=native_clock()})
+                emit('marker',{label='pawn_change',index=marker,from=last_pawn,to=pawn,sample_index=sample_index,native_clock=clock})
             end
             last_pawn=pawn
         elseif row.fields.Pawn==nil and entry.class then
@@ -145,7 +150,10 @@ local function sample()
 end
 local function stop(reason)
     if not capture.active then return end
-    emit('recording_stop',{reason=reason})
+    emit('recording_stop',{reason=reason,native_clock=native_clock()})
+    local status=native:stop()
+    emit('native_status',{status=status,output=native.output})
+    log('native: '..tostring(status))
     capture.active=false
     cached={}
     leader=nil
@@ -178,11 +186,18 @@ end)
 bind('F8', function()
     if capture.active then stop('manual'); return end
     if started and not exported then log('export previous capture with F10 before starting another'); return end
+    local prior_native=native:status()
+    if prior_native=='exporting' then log('native export finishing; retry F8 shortly'); return end
+    if prior_native=='restore_failed' then log('native hook restoration failed; close game before recording again'); return end
     generation=generation+1
     local resolve_start=os.clock()
     resolve(); recorded_mode=mode; last_pawn=nil; scheduler_errors=0; perf={polls=0,clock_s=0,max_clock_s=0,resolve_clock_s=os.clock()-resolve_start,skipped_pending=0,max_queue_clock_s=0}
     capture:reset(); marker=0; sample_index=0; started=os.time(); capture_hooks=tracer:list(); capture_hook_status=tracer.status; exported=false
     capture_id=string.format('%s_%06d_%03d',os.date('%Y%m%d-%H%M%S'),math.floor((os.clock()%1000)*1000),generation)
+    local native_status=native:start(capture_id)
+    emit('native_status',{status=native_status,output=native.output})
+    log('native: '..tostring(native_status))
+    started=os.time()
     leader=nil
     if config.leader_probe and mode~='empty' then
         local path=config.capture_dir..'/leader_'..capture_id..'.jsonl'
@@ -206,8 +221,9 @@ end)
 bind('F10', function()
     if not started then log('no capture yet'); return end
     stop('export')
+    log('native export status: '..tostring(native:status()))
     exported = export(capture,'capture',{mode='trace', capture_id=capture_id, sample_mode=recorded_mode, duration_s=duration, scheduler_errors=scheduler_errors, performance=perf, started_unix_s=started, hooks=capture_hooks,
-        hook_status=capture_hook_status, sample_interval_ms=interval, max_events=capture.limit, max_bytes=capture.max_bytes})
+        hook_status=capture_hook_status, sample_interval_ms=interval, max_events=capture.limit, max_bytes=capture.max_bytes,native_status=native:status(),native_output=native.output})
 end)
 -- Compatibility scheduler for UE4SS 3.x / Rebirth builds; only one queued task.
 LoopAsync(interval,function()
@@ -228,4 +244,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: camera-data-v10; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: unified F8 recorder; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')

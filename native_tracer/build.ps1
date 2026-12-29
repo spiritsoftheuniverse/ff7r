@@ -36,7 +36,7 @@ $dll = Join-Path $OutDir 'UnrealProbeNativeTracer.dll'
 if ($LASTEXITCODE -ne 0) { throw 'assembly build failed' }
 & $clangCl /nologo /c /O2 /GS- /GR- /EHs-c- /D_HAS_EXCEPTIONS=0 /I $incUcrt /I $incShared /I $incUm (Join-Path $source 'tracer_agent.cpp') /Fo:$cppObj
 if ($LASTEXITCODE -ne 0) { throw 'C++ build failed' }
-& $lld /nologo /dll /nodefaultlib /entry:DllMain /libpath:$libUm /libpath:$libUcrt /out:$dll $asmObj $cppObj kernel32.lib
+& $lld /nologo /dll /nodefaultlib /entry:DllMain /libpath:$libUm /libpath:$libUcrt /out:$dll $asmObj $cppObj kernel32.lib advapi32.lib
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 Write-Host "Built $dll"
 Get-Item -LiteralPath $dll | Select-Object FullName, Length, LastWriteTime

@@ -1,5 +1,5 @@
 # UnrealProbe — FF7 Rebirth
-A reusable, read-only UE4SS Lua runtime diagnostic framework. Initial profile:
+A reusable UE4SS runtime diagnostic framework (no gameplay-value writes). Initial profile:
 battle-camera movement and character switching in Final Fantasy VII Rebirth.
 It is a probe, **not** a camera-speed mod. No game assets, executable, save,
 PAK or binary dependency is included.
@@ -19,14 +19,17 @@ If the local directory is empty, clone first:
 git clone https://github.com/spiritsoftheuniverse/ff7r.git F:\dev\ff7r
 ```
 
+**Default recording workflow:** launch the game, enter combat, press **F8**, play normally and switch characters, then press **F10** to stop and export (or F8 to stop first). No external process reader, PID, live-context wait, F6/F7 or experiment command is required. Each recording is capped at 60 seconds by default. Native and Lua files share the same capture ID; wait for the native footer before uploading them.
+
+Deployment builds the native DLL locally and validates all 24 probe sites against the pinned executable (requires the existing LLVM/Windows SDK and Python capstone). Native functions are loaded via Lua `package.loadlib`; if unavailable or validation fails, the Lua log explicitly reports native failure rather than claiming a complete capture. `-LuaOnly` explicitly disables native deployment. Native hooks temporarily patch executable memory and restore it on stop; no camera values are written. Do not run the legacy external tracer or experiment concurrently. Native support in the installed UE4SS build and live hook behavior must be verified locally.
+
 Close the game before deployment or removal. DEPLOY stages the mod, checks
 an ownership marker before replacing an existing installation, enables it using
 UE4SS's `enabled.txt` and writes the absolute capture directory into
 `Scripts/local_config.lua`. It regenerates the installed local config on each
 deployment; pass the same custom parameters again to preserve them. Nothing is
 written into `mods.txt`, existing mods, game assets or saves. Captures default to
-`F:\dev\ff7r\captures` and are gitignored. Only explicit export writes capture
-files; no telemetry or network traffic occurs.
+`F:\dev\ff7r\captures` and are gitignored. The native trace exports after recording stops; F10 exports the Lua capture; no telemetry or network traffic occurs.
 
 Launch Rebirth normally. Check UE4SS's log for `[UnrealProbe] ready`.
 Run discovery while in a real battle, not at startup or in a loading screen.

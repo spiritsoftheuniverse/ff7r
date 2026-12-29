@@ -86,6 +86,9 @@ def load_native_trace(path):
         raise ValueError(f"{path}: unsupported trace schema")
     events = [r for r in rows if r.get("kind") == "event"]
     summaries = [r for r in rows if r.get("kind") == "summary"]
+    inputs = [r for r in rows if r.get("kind") == "input"]
+    if "input_events" in footer and footer["input_events"] != len(inputs):
+        raise ValueError(f"{path}: input count mismatch")
     if footer.get("events_written") != len(events):
         raise ValueError(f"{path}: footer event count does not match events ({footer.get('events_written')} vs {len(events)})")
     freq = header.get("qpc_freq")
@@ -96,7 +99,7 @@ def load_native_trace(path):
     for e in events:
         e["unix"] = start_unix + (e["qpc"] - start_qpc) / freq
     return {"path": str(path), "header": header, "footer": footer,
-            "events": events, "summaries": summaries,
+            "events": events, "summaries": summaries, "inputs": inputs,
             "duration_s": (footer["end_qpc"] - header["start_qpc"]) / freq}
 
 
