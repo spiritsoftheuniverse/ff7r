@@ -55,6 +55,11 @@ CTL_EXP_ACTIVE = 1372
 KIND_APPLY, KIND_RESTORE = 1, 2
 STATUS_OK = 1
 SCHEMA = "unrealprobe-camera-transition-speed-v1"
+# The interpolator/state object is heap-resident; validate the whole accessed
+# span through the process region query when it is outside the image.
+TRANSITION_OBJECT_SPAN = EXP_STRUCT_TO_MODULE + 0x98
+LIVE_SNAPSHOT_ATTEMPTS = 24
+LIVE_SNAPSHOT_DELAY_S = 0.005
 
 
 def require(ok, message):
@@ -88,72 +93,300 @@ def put_u64(view, off, value):
 
 def fingerprint(exe):
     data = Path(exe).read_bytes()
-    require(hashlib.sha256(data).hexdigest() == SHA256, "unsupported executable SHA256")
-    stamp, size, sections = pe_layout(data)
-    pe, = struct.unpack_from("<I", data, 0x3C)
-    base, = struct.unpack_from("<Q", data, pe + 24 + 24)
-    require((stamp, size, base) == (STAMP, SIZE, PREFERRED_BASE), "disk PE identity mismatch")
+    require(hashlib.sha256(data).hexdigest() == SHA256,
+            "unsupported executable SHA256")
+
+    stamp, size, base, sections = pe_layout(data)
+
+    require((stamp, size, base) == (STAMP, SIZE, PREFERRED_BASE),
+            "disk PE identity mismatch")
+
     for rva, sig in SIGNATURES.items():
-        require(any(s[1] <= rva and rva + len(sig) <= s[2] and s[3] & 0x20000000
-                    for s in sections), f"signature RVA not executable: {rva:#x}")
         off = None
-        for _, start, secsize, raw_off, _ in sections:
-            if start <= rva and rva + len(sig) <= start + secsize:
+
+        for _, start, secsize, raw_off, flags in sections:
+            if (start <= rva
+                    and rva + len(sig) <= start + secsize
+                    and flags & 0x20000000):
                 off = raw_off + rva - start
                 break
-        require(off is not None and data[off:off + len(sig)] == sig,
+
+        require(off is not None,
+                f"signature RVA not executable: {rva:#x}")
+
+        require(data[off:off + len(sig)] == sig,
                 f"disk signature mismatch at {rva:#x}")
+
     return stamp, size, base, sections
 
 
-def verify_live(read, base, size, layout):
+def _exact(read, at, n):
+    require(type(at) is int and 0x10000 <= at < 0x800000000000 and n > 0,
+            "invalid live read address")
+    data = read(at, n)
+    require(len(data) == n, "short live read")
+    return data
+
+
+def _region_bounds(region, at, length, *, allow_execute=False):
+    require(region is not None, "committed memory region query required")
+    result = None
+    try:
+        result = region(at, length, allow_execute=allow_execute)
+    except TypeError:
+        try:
+            result = region(at, length)
+        except TypeError:
+            result = region(at)
+    require(isinstance(result, (list, tuple)) and len(result) >= 3,
+            "memory region query returned invalid bounds")
+    alloc, base, size = (int(result[0]), int(result[1]), int(result[2]))
+    require(alloc > 0 and base > 0 and size > 0 and alloc <= base
+            and base <= at and at + length <= base + size,
+            "object lies outside committed memory region")
+    return result
+
+
+def _known_probe_specs():
+    allowed = {}
+    for specs in NT.PROFILES.values():
+        for spec in specs:
+            allowed.setdefault(spec["rva"], []).append({
+                "kind": spec["kind"], "steal_len": spec["steal_len"],
+                "expected": bytes.fromhex(spec["expected"]),
+                "target_rva": spec["target_rva"],
+            })
+    return allowed
+
+
+CAMERA_REQUIRED_RVAS = frozenset(
+    spec["rva"] for spec in NT.PROFILES["phase_b"]
+    if spec["rva"] in (0x1384A40, 0x1384A65, 0x1384B2D, 0x1384B3A,
+                       0x1384CA2, 0x1384E41, 0x1384F42, 0x1384F47)
+)
+
+
+def _validate_hooks(read, base, metadata, *, pid=None, process_created=None,
+                    region=None):
+    """Verify tracer-published hook installation metadata against live bytes."""
+    require(isinstance(metadata, dict), "verified hook metadata missing")
+    require(metadata.get("pid") and metadata.get("process_created") and
+            metadata.get("module_base") == base and
+            metadata.get("tramp_base") and metadata.get("tramp_size") and
+            metadata.get("common_entry"),
+            "hook metadata identity or installation fields invalid")
+    if pid is not None:
+        require(metadata["pid"] == pid, "hook metadata process id mismatch")
+    if process_created is not None:
+        require(metadata["process_created"] == process_created,
+                "hook metadata process creation identity mismatch")
+    hooks = metadata.get("hooks")
+    require(isinstance(hooks, list) and 0 < len(hooks) <= NT.CTL_HOOK_MAX,
+            "hook metadata entry count invalid")
+    tramp_base = metadata["tramp_base"]
+    tramp_size = metadata["tramp_size"]
+    require(tramp_base % 0x1000 == 0
+            and tramp_size >= 256 + len(hooks) * 192,
+            "hook metadata trampoline allocation invalid")
+    tramp_end = tramp_base + tramp_size
+    allowed = _known_probe_specs()
+    verified = {}
+    for index, hook in enumerate(hooks):
+        require(hook.get("id") == index, "hook metadata id mismatch")
+        rva = hook.get("rva")
+        require(type(rva) is int and rva in allowed,
+                f"hook metadata is not a verified probe: {rva!r}")
+        require(rva not in verified, f"duplicate hook metadata for {rva:#x}")
+        kind = hook.get("kind_name")
+        steal_len = hook.get("steal_len")
+        expected = hook.get("expected")
+        patch = hook.get("patch")
+        require(type(steal_len) is int and 5 <= steal_len <= 16
+                and isinstance(expected, bytes) and len(expected) == steal_len
+                and isinstance(patch, bytes) and len(patch) == steal_len,
+                "hook metadata byte span invalid")
+        matches = [spec for spec in allowed[rva]
+                   if spec["kind"] == kind and spec["steal_len"] == steal_len
+                   and spec["expected"] == expected
+                   and hook.get("target_va") == (
+                       0 if spec["kind"] == "func" else base + spec["target_rva"])]
+        require(matches, f"hook metadata does not match pinned probe at {rva:#x}")
+        spec = matches[0]
+        site_va = base + rva
+        require(hook.get("site_va") == site_va, "hook site address mismatch")
+        require(patch[0] == 0xE9 and patch[5:] == expected[5:],
+                f"installed hook patch bytes invalid at {rva:#x}")
+        rel, = struct.unpack_from("<i", patch, 1)
+        entry_stub = hook.get("entry_stub")
+        continuation = hook.get("continuation")
+        require(entry_stub == site_va + 5 + rel,
+                f"hook patch destination mismatch at {rva:#x}")
+        require(entry_stub % 16 == 0 and continuation % 16 == 0
+                and tramp_base <= entry_stub and entry_stub + 19 <= tramp_end
+                and tramp_base <= continuation and continuation >= entry_stub + 19,
+                f"hook trampoline outside verified trampoline allocation at {rva:#x}")
+        if kind == "func":
+            cont_len = steal_len + 14
+        elif kind == "call":
+            cont_len = 28
+        else:
+            cont_len = 14
+        require(continuation + cont_len <= tramp_end,
+                f"hook continuation exceeds trampoline allocation at {rva:#x}")
+        entry_bytes = _exact(read, entry_stub, 19)
+        want_entry = (b"\x68" + struct.pack("<I", index) +
+                      b"\xff\x25\x00\x00\x00\x00" +
+                      struct.pack("<Q", metadata["common_entry"]))
+        require(entry_bytes == want_entry,
+                f"hook trampoline entry stub mismatch at {rva:#x}")
+        if kind == "func":
+            want_cont = (expected + b"\xff\x25\x00\x00\x00\x00" +
+                         struct.pack("<Q", site_va + steal_len))
+        elif kind == "call":
+            want_cont = (b"\xff\x35\x06\x00\x00\x00\xff\x25\x08\x00\x00\x00" +
+                         struct.pack("<Q", site_va + 5) +
+                         struct.pack("<Q", base + spec["target_rva"]))
+        else:
+            want_cont = (b"\xff\x25\x00\x00\x00\x00" +
+                         struct.pack("<Q", base + spec["target_rva"]))
+        require(_exact(read, continuation, cont_len) == want_cont,
+                f"hook trampoline continuation mismatch at {rva:#x}")
+        require(_exact(read, site_va, steal_len) == patch,
+                f"live hook patch bytes mismatch at {rva:#x}")
+        item = dict(hook)
+        item["expected"] = expected
+        item["patch"] = patch
+        verified[rva] = item
+    require(CAMERA_REQUIRED_RVAS <= set(verified),
+            "verified camera-transition hooks are incomplete")
+    return verified
+
+
+def verify_live(read, base, size, layout, hook_metadata=None, *, pid=None,
+                process_created=None, region=None):
     require(size == SIZE, "loaded module size mismatch")
-    require(pe_layout(read(base, 4096)) == layout, "loaded PE identity mismatch")
+    require(isinstance(layout, tuple) and len(layout) == 4,
+            "disk layout contract mismatch")
+    disk_stamp, disk_size, disk_base, disk_sections = layout
+    require(disk_stamp == STAMP and disk_size == SIZE and
+            disk_base == PREFERRED_BASE,
+            "disk PE identity mismatch")
+    live_stamp, live_size, live_base, live_sections = pe_layout(
+        _exact(read, base, 4096))
+    require((live_stamp, live_size, live_sections) ==
+            (disk_stamp, disk_size, disk_sections),
+            "loaded PE timestamp, size or section layout mismatch")
+    require(live_base in (base, PREFERRED_BASE),
+            "loaded PE header base is neither loaded module base nor preferred base")
+    hooks = {}
+    if hook_metadata is not None:
+        hooks = _validate_hooks(read, base, hook_metadata, pid=pid,
+                                process_created=process_created, region=region)
     for rva, sig in SIGNATURES.items():
-        require(read(base + rva, len(sig)) == sig, f"live signature mismatch at {rva:#x}")
+        actual = _exact(read, base + rva, len(sig))
+        hook = hooks.get(rva)
+        if hook is not None:
+            require(len(sig) >= hook["steal_len"]
+                    and hook["expected"] == sig[:hook["steal_len"]],
+                    f"hook metadata does not cover signature at {rva:#x}")
+            expected = hook["patch"] + sig[hook["steal_len"]:]
+        else:
+            expected = sig
+        require(actual == expected, f"live signature mismatch at {rva:#x}")
+    return hooks
 
 
-def read_live(view, read, base):
-    """Read the tracer-published live context and verify against live memory."""
-    seq1 = u64(view, CTL_LIVE_SEQ)
-    require(seq1 % 2 == 0, "live telemetry writer active")
-    state_ptr = u64(view, CTL_LIVE_STRUCT)
-    qpc = u64(view, CTL_LIVE_QPC)
-    module = u64(view, CTL_LIVE_MODULE)
-    dur_bits = u32(view, CTL_LIVE_DURATION)
-    rem_bits = u32(view, CTL_LIVE_REMAINING)
-    prog_bits = u32(view, CTL_LIVE_PROGRESS)
-    alpha_bits = u32(view, CTL_LIVE_ALPHA)
-    seq2 = u64(view, CTL_LIVE_SEQ)
-    require(seq1 == seq2, "live telemetry changed while reading")
-    require(state_ptr and module and state_ptr - EXP_STRUCT_TO_MODULE == module,
-            "no fresh verified transition context")
-    require(module >= base and module < base + SIZE, "module pointer outside image")
-    vtable, = struct.unpack("<Q", read(module, 8))
-    require(base <= vtable < base + SIZE, "module vtable outside image")
-    getter, = struct.unpack("<Q", read(vtable + 0x40, 8))
-    require(getter == base + ALPHA_GETTER_RVA, "module vtable alpha getter mismatch")
-    live_dur, = struct.unpack("<I", read(module + MODULE_DURATION, 4))
-    live_rem, = struct.unpack("<I", read(module + MODULE_REMAINING, 4))
-    live_prog, = struct.unpack("<I", read(module + MODULE_PROGRESS, 4))
-    live_alpha, = struct.unpack("<I", read(module + MODULE_ALPHA, 4))
-    require((dur_bits, rem_bits, prog_bits, alpha_bits) ==
-            (live_dur, live_rem, live_prog, live_alpha),
-            "control telemetry does not match live module memory")
-    values = {"module": module, "vtable": vtable, "state_ptr": state_ptr, "qpc": qpc,
-              "duration": f32(dur_bits), "duration_bits": dur_bits,
-              "remaining": f32(rem_bits), "remaining_bits": rem_bits,
-              "progress": f32(prog_bits), "progress_bits": prog_bits,
-              "alpha": f32(alpha_bits), "alpha_bits": alpha_bits}
-    require(math.isfinite(values["duration"]) and 0.01 <= values["duration"] <= 30.0,
-            "implausible temporal duration")
-    require(math.isfinite(values["remaining"]) and -1e-5 <= values["remaining"] <= values["duration"] + 1e-3,
-            "implausible interpolation remaining time")
-    require(math.isfinite(values["progress"]) and 0.0 <= values["progress"] <= 1.0001,
-            "implausible interpolation progress")
-    require(math.isfinite(values["alpha"]) and -1e-4 <= values["alpha"] <= 1.0001,
-            "implausible transition alpha")
-    return values
+def _module_live_fields(read, module):
+    vtable, = struct.unpack("<Q", _exact(read, module, 8))
+    live_dur, = struct.unpack("<I", _exact(read, module + MODULE_DURATION, 4))
+    live_rem, = struct.unpack("<I", _exact(read, module + MODULE_REMAINING, 4))
+    live_prog, = struct.unpack("<I", _exact(read, module + MODULE_PROGRESS, 4))
+    live_alpha, = struct.unpack("<I", _exact(read, module + MODULE_ALPHA, 4))
+    return vtable, (live_dur, live_rem, live_prog, live_alpha)
+
+
+def read_live(view, read, base, region=None):
+    """Read tracer-published live context with bounded coherent-snapshot retries."""
+    last_reason = "live telemetry did not stabilize"
+    for attempt in range(LIVE_SNAPSHOT_ATTEMPTS):
+        seq1 = u64(view, CTL_LIVE_SEQ)
+        if seq1 % 2:
+            last_reason = "live telemetry writer active"
+        else:
+            state_ptr = u64(view, CTL_LIVE_STRUCT)
+            qpc = u64(view, CTL_LIVE_QPC)
+            module = u64(view, CTL_LIVE_MODULE)
+            dur_bits = u32(view, CTL_LIVE_DURATION)
+            rem_bits = u32(view, CTL_LIVE_REMAINING)
+            prog_bits = u32(view, CTL_LIVE_PROGRESS)
+            alpha_bits = u32(view, CTL_LIVE_ALPHA)
+            seq2 = u64(view, CTL_LIVE_SEQ)
+            if seq1 != seq2 or seq2 % 2:
+                last_reason = "live telemetry changed while reading"
+            else:
+                require(state_ptr and module and
+                        state_ptr - EXP_STRUCT_TO_MODULE == module,
+                        "no fresh verified transition context")
+                require(module >= 0x10000 and module % 8 == 0
+                        and module + TRANSITION_OBJECT_SPAN <= 0x800000000000,
+                        "transition object address or bounds invalid")
+                in_image = base <= module < base + SIZE
+                if in_image:
+                    require(module + TRANSITION_OBJECT_SPAN <= base + SIZE,
+                            "transition object exceeds executable image")
+                else:
+                    require(region is not None,
+                            "heap transition object requires committed region validation")
+                    _region_bounds(region, module, TRANSITION_OBJECT_SPAN)
+                vtable, live_fields = _module_live_fields(read, module)
+                require(vtable % 8 == 0 and base <= vtable
+                        and vtable + 0x48 <= base + SIZE,
+                        "module vtable outside executable image")
+                getter, = struct.unpack("<Q", _exact(read, vtable + 0x40, 8))
+                update, = struct.unpack("<Q", _exact(read, vtable + 0x28, 8))
+                require(getter == base + ALPHA_GETTER_RVA,
+                        "module vtable alpha getter mismatch")
+                require(update == base + UPDATE_RVA,
+                        "module vtable update slot mismatch")
+                seq3 = u64(view, CTL_LIVE_SEQ)
+                if seq3 != seq2 or seq3 % 2:
+                    last_reason = "live telemetry changed during memory read"
+                elif (dur_bits, rem_bits, prog_bits, alpha_bits) != live_fields:
+                    last_reason = "control telemetry does not match live module memory"
+                else:
+                    # Confirm live object memory did not change while validating.
+                    vtable2, live_fields2 = _module_live_fields(read, module)
+                    seq4 = u64(view, CTL_LIVE_SEQ)
+                    if (seq4 != seq3 or seq4 % 2 or vtable2 != vtable
+                            or live_fields2 != live_fields):
+                        last_reason = "live transition object changed during snapshot"
+                    else:
+                        values = {
+                            "module": module, "vtable": vtable,
+                            "state_ptr": state_ptr, "qpc": qpc,
+                            "duration": f32(dur_bits), "duration_bits": dur_bits,
+                            "remaining": f32(rem_bits), "remaining_bits": rem_bits,
+                            "progress": f32(prog_bits), "progress_bits": prog_bits,
+                            "alpha": f32(alpha_bits), "alpha_bits": alpha_bits,
+                            "snapshot_attempts": attempt + 1,
+                        }
+                        require(math.isfinite(values["duration"])
+                                and 0.01 <= values["duration"] <= 30.0,
+                                "implausible temporal duration")
+                        require(math.isfinite(values["remaining"])
+                                and -1e-5 <= values["remaining"]
+                                <= values["duration"] + 1e-3,
+                                "implausible interpolation remaining time")
+                        require(math.isfinite(values["progress"])
+                                and 0.0 <= values["progress"] <= 1.0001,
+                                "implausible interpolation progress")
+                        require(math.isfinite(values["alpha"])
+                                and -1e-4 <= values["alpha"] <= 1.0001,
+                                "implausible transition alpha")
+                        return values
+        if attempt + 1 < LIVE_SNAPSHOT_ATTEMPTS:
+            time.sleep(LIVE_SNAPSHOT_DELAY_S)
+    raise ValueError(last_reason)
 
 
 def qpc_fresh(live_qpc, max_age_s=2.0):
@@ -237,17 +470,26 @@ def wait_live_after(view, old_seq, timeout_s=3.0):
 
 def run_inspect(pid, exe, state=None, speed=None, mode="inspect", wait_s=15.0):
     layout = fingerprint(exe)
-    read, base, size, close, identity, _region = windows_process(pid, exe)
+    read, base, size, close, identity, region, _write = windows_process(
+        pid, exe, camera_access=True, writable=False)
     handle = view = None
     try:
-        verify_live(read, base, size, layout)
+        process_created = identity()
         handle, view, _k32 = NT.open_or_create_ctl(pid)
         state_info = NT.read_ctl(view)
+        require(u32(view, NT.CTL_OFF_MAGIC) == NT.CTL_MAGIC
+                and u32(view, NT.CTL_OFF_VERSION) == NT.CTL_VERSION,
+                "control mapping contract mismatch")
         require(state_info["status"] == 1, "native tracer is not running")
-        require(u32(view, CTL_EXP_ALLOWED) == 1, "tracer started without --allow-experiment")
-        live = read_live(view, read, base)
+        require(u32(view, CTL_EXP_ALLOWED) == 1,
+                "tracer started without --allow-experiment")
+        hook_metadata = NT.read_hook_metadata(view)
+        verify_live(read, base, size, layout, hook_metadata,
+                    pid=pid, process_created=process_created, region=region)
+        live = read_live(view, read, base, region)
+        require(identity() == process_created, "process identity changed during inspection")
         age = qpc_fresh(live["qpc"])
-        result = {"mode": mode, "pid": pid, "process_created": identity(),
+        result = {"mode": mode, "pid": pid, "process_created": process_created,
                   "module_base": hex(base), "vtable": hex(live["vtable"]),
                   "module": hex(live["module"]), "state_ptr": hex(live["state_ptr"]),
                   "duration_s": live["duration"], "remaining_s": live["remaining"],
@@ -280,7 +522,7 @@ def run_inspect(pid, exe, state=None, speed=None, mode="inspect", wait_s=15.0):
             old_seq = u64(view, CTL_LIVE_SEQ)
             send_command(view, packet, timeout_s=wait_s)
             wait_live_after(view, old_seq)
-            after = read_live(view, read, base)
+            after = read_live(view, read, base, region)
             require(after["duration_bits"] == bits(target),
                     "scaled duration not observed after native boundary write")
             require(u32(view, CTL_EXP_ACTIVE) == 1, "tracer experiment flag not active")
@@ -302,7 +544,7 @@ def run_inspect(pid, exe, state=None, speed=None, mode="inspect", wait_s=15.0):
             old_seq = u64(view, CTL_LIVE_SEQ)
             send_command(view, packet, timeout_s=wait_s)
             wait_live_after(view, old_seq)
-            after = read_live(view, read, base)
+            after = read_live(view, read, base, region)
             require(after["duration_bits"] == j["original_duration_bits"],
                     "original duration not observed after native restoration")
             require(u32(view, CTL_EXP_ACTIVE) == 0, "tracer experiment flag still active")

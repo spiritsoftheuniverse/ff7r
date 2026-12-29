@@ -44,6 +44,12 @@
 #define CTL_OFF_ACK_STATUS 1364
 #define CTL_OFF_EXP_ALLOWED 1368
 #define CTL_OFF_EXP_ACTIVE 1372
+/* Published hook installation metadata (verified sites/trampolines). */
+#define CTL_OFF_HOOK_META 1408
+#define CTL_HOOK_MAGIC 0x314D4B48UL /* "HKM1" little-endian */
+#define CTL_HOOK_VERSION 1
+#define CTL_HOOK_MAX 24
+#define CTL_HOOK_ENTRY_SIZE 80
 #define EXP_KIND_APPLY 1u
 #define EXP_KIND_RESTORE 2u
 #define EXP_STATUS_OK 1u
@@ -101,6 +107,33 @@ struct ProbeCfg {
     uint32_t snap_len;
     uint8_t expected[16];
 };
+
+struct HookMetaHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pid;
+    uint32_t hook_count;
+    uint64_t process_created;
+    uint64_t module_base;
+    uint64_t tramp_base;
+    uint64_t tramp_size;
+    uint64_t common_entry;
+    uint64_t reserved;
+};
+struct HookMetaEntry {
+    uint32_t id;
+    uint32_t kind;
+    uint32_t rva;
+    uint32_t steal_len;
+    uint64_t site_va;
+    uint64_t entry_stub;
+    uint64_t continuation;
+    uint64_t target_va;
+    uint8_t expected[16];
+    uint8_t patch[16];
+};
+static_assert(sizeof(HookMetaHeader) == 64, "hook metadata header layout");
+static_assert(sizeof(HookMetaEntry) == 80, "hook metadata entry layout");
 
 struct TraceEvent {
     uint64_t qpc;
@@ -182,6 +215,7 @@ static ThreadCounts g_threads[MAX_THREADS];
 static uint32_t g_thread_count = 0;
 static uint64_t g_thread_overflow = 0;
 static uint8_t* g_tramp = 0;
+static size_t g_tramp_size = 0;
 static uint8_t g_orig[MAX_PROBES][16];
 static uint32_t g_old_protect[MAX_PROBES];
 static uint32_t g_patched[MAX_PROBES];
@@ -955,6 +989,56 @@ static uint8_t* alloc_near(uint8_t* base, size_t size) {
     return 0;
 }
 
+static void clear_hook_metadata(void) {
+    if (!g_ctl_view) return;
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_HOOK_META) = 0;
+    MemoryBarrier();
+}
+
+static void publish_hook_metadata(void) {
+    if (!g_ctl_view) return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(NULL);
+    if (!base) return;
+    HookMetaHeader h;
+    memset(&h, 0, sizeof(h));
+    h.version = CTL_HOOK_VERSION;
+    h.pid = (uint32_t)GetCurrentProcessId();
+    h.hook_count = g_probe_count;
+    FILETIME created, exited, kernel, user;
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        h.process_created = ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
+    }
+    h.module_base = (uint64_t)(uintptr_t)base;
+    h.tramp_base = (uint64_t)(uintptr_t)g_tramp;
+    h.tramp_size = (uint64_t)g_tramp_size;
+    h.common_entry = (uint64_t)(uintptr_t)&tracer_common_entry;
+    memset(g_ctl_view + CTL_OFF_HOOK_META, 0, sizeof(HookMetaHeader) + (size_t)CTL_HOOK_MAX * sizeof(HookMetaEntry));
+    memcpy(g_ctl_view + CTL_OFF_HOOK_META, &h, sizeof(h));
+    for (uint32_t i = 0; i < g_probe_count && i < CTL_HOOK_MAX; i++) {
+        ProbeCfg* pc = &g_probes[i];
+        HookMetaEntry e;
+        memset(&e, 0, sizeof(e));
+        e.id = i;
+        e.kind = pc->kind;
+        e.rva = pc->rva;
+        e.steal_len = pc->steal_len;
+        e.site_va = (uint64_t)(uintptr_t)(base + pc->rva);
+        e.entry_stub = g_entry_stub[i];
+        e.continuation = g_cont[i];
+        e.target_va = (pc->kind == KIND_CALL || pc->kind == KIND_JMP)
+            ? (uint64_t)(uintptr_t)(base + pc->target_rva) : 0;
+        memcpy(e.expected, pc->expected, 16);
+        const uint8_t* site = base + pc->rva;
+        for (uint32_t b = 0; b < pc->steal_len && b < 16; b++) e.patch[b] = site[b];
+        uint8_t* dst = g_ctl_view + CTL_OFF_HOOK_META + sizeof(HookMetaHeader)
+                     + (size_t)i * sizeof(HookMetaEntry);
+        memcpy(dst, &e, sizeof(e));
+    }
+    MemoryBarrier();
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_HOOK_META) = CTL_HOOK_MAGIC;
+    MemoryBarrier();
+}
+
 static void restore_all(void) {
     for (uint32_t i = 0; i < g_probe_count; i++) {
         if (!g_patched[i]) continue;
@@ -968,6 +1052,7 @@ static void restore_all(void) {
         }
         g_patched[i] = 0;
     }
+    clear_hook_metadata();
 }
 
 static int install_hooks(void) {
@@ -989,6 +1074,7 @@ static int install_hooks(void) {
     size_t tramp_size = 256 + (size_t)g_probe_count * 192;
     g_tramp = alloc_near(base, tramp_size);
     if (!g_tramp) return 0;
+    g_tramp_size = tramp_size;
     uint8_t* cur = g_tramp;
     for (uint32_t i = 0; i < g_probe_count; i++) {
         ProbeCfg* pc = &g_probes[i];
@@ -1068,6 +1154,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
     if (!load_config()) { set_error("config load/parse failed"); return 2; }
     g_exp_active = 0; g_exp_module = 0; g_exp_vtable = 0;
     g_exp_orig_duration_bits = 0; g_exp_scaled_duration_bits = 0; g_cmd_seq_seen = 0;
+    clear_hook_metadata();
     if (g_ctl_view) {
         for (uint32_t z = CTL_OFF_LIVE_STRUCT; z < CTL_OFF_EXP_ACTIVE + 4; z++)
             g_ctl_view[z] = 0;
@@ -1093,6 +1180,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
         g_pre_capacity = pre_cap;
     }
     if (!install_hooks()) { set_error("hook validation or installation failed"); return 4; }
+    publish_hook_metadata();
     LARGE_INTEGER q, pf;
     QueryPerformanceCounter(&q); QueryPerformanceFrequency(&pf);
     g_start_qpc = (uint64_t)q.QuadPart; g_qpc_freq = (uint64_t)pf.QuadPart;

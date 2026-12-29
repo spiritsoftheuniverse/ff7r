@@ -192,6 +192,17 @@ class NativeTracerIntegrationTest(unittest.TestCase):
                     t.inject_dll(dll)
                     rc = t.call_dll(dll, "TracerStart")
                     self.assertEqual(rc, 0, NT.read_ctl(view))
+                    meta = NT.read_hook_metadata(view)
+                    self.assertEqual(meta["pid"], proc.pid)
+                    self.assertEqual(meta["module_base"], t.base)
+                    self.assertEqual(len(meta["hooks"]), len(probes))
+                    for hook, p in zip(meta["hooks"], probes):
+                        self.assertEqual(hook["rva"], p["rva"])
+                        self.assertEqual(hook["kind_name"], p["kind"])
+                        self.assertEqual(hook["expected"].hex(), p["expected"])
+                        self.assertEqual(t.read(t.base + p["rva"], p["steal_len"]),
+                                         hook["patch"])
+                        self.assertEqual(hook["site_va"], t.base + p["rva"])
                     # Shared clock file must be live and advance.
                     time.sleep(0.08)
                     raw1 = clock.read_bytes()
@@ -205,6 +216,8 @@ class NativeTracerIntegrationTest(unittest.TestCase):
                     time.sleep(0.15)
                     rc = t.call_dll(dll, "TracerStopAndWrite")
                     self.assertEqual(rc, 0, NT.read_ctl(view))
+                    self.assertEqual(struct.unpack_from(
+                        "<I", C.string_at(view + NT.CTL_OFF_HOOK_META, 4))[0], 0)
                 finally:
                     k32.UnmapViewOfFile(C.c_void_p(view))
                     k32.CloseHandle(C.c_void_p(handle))

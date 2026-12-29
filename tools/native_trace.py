@@ -37,6 +37,15 @@ CTL_OFF_CONFIG = 16
 CTL_CONFIG_CHARS = 512
 CTL_OFF_ERROR = 1040
 CTL_ERROR_CHARS = 256
+CTL_OFF_HOOK_META = 1408
+CTL_HOOK_MAGIC = 0x314D4B48
+CTL_HOOK_VERSION = 1
+CTL_HOOK_HEADER_SIZE = 64
+CTL_HOOK_ENTRY_SIZE = 80
+CTL_HOOK_MAX = 24
+_HOOK_HEADER = struct.Struct("<IIIIQQQQQQ")
+_HOOK_ENTRY = struct.Struct("<IIIIQQQQ16s16s")
+HOOK_KINDS = {0: "func", 1: "call", 2: "jmp"}
 STATUS = {0: "idle", 1: "running", 2: "stopped", 3: "error"}
 DEFAULT_CAPACITY = 32768
 
@@ -522,6 +531,40 @@ def read_ctl(view):
     cfg = cfg_raw.split("\0", 1)[0]
     return {"status": status, "status_name": STATUS.get(status, "unknown"),
             "error": err_raw.decode("utf-8", "replace"), "config_path": cfg}
+
+
+def read_hook_metadata(view):
+    """Parse the tracer's published verified hook installation metadata."""
+    raw = C.string_at(view + CTL_OFF_HOOK_META, CTL_HOOK_HEADER_SIZE)
+    (magic, version, pid, count, created, module_base, tramp_base,
+     tramp_size, common_entry, reserved) = _HOOK_HEADER.unpack(raw)
+    require(magic == CTL_HOOK_MAGIC, "hook metadata magic mismatch")
+    require(version == CTL_HOOK_VERSION, "hook metadata version mismatch")
+    require(0 < count <= CTL_HOOK_MAX, "hook metadata count invalid")
+    require(pid > 0 and created > 0, "hook metadata process identity missing")
+    require(module_base > 0 and tramp_base > 0 and tramp_size > 0
+            and common_entry > 0 and reserved == 0,
+            "hook metadata installation fields invalid")
+    total = CTL_HOOK_HEADER_SIZE + count * CTL_HOOK_ENTRY_SIZE
+    require(CTL_OFF_HOOK_META + total <= CTL_SIZE, "hook metadata out of mapping bounds")
+    hooks = []
+    for i in range(count):
+        off = view + CTL_OFF_HOOK_META + CTL_HOOK_HEADER_SIZE + i * CTL_HOOK_ENTRY_SIZE
+        raw_entry = C.string_at(off, CTL_HOOK_ENTRY_SIZE)
+        (hid, kind, rva, steal_len, site_va, entry_stub, continuation,
+         target_va, expected, patch) = _HOOK_ENTRY.unpack(raw_entry)
+        require(hid == i, "hook metadata id out of order")
+        require(kind in HOOK_KINDS, "hook metadata kind invalid")
+        require(5 <= steal_len <= 16, "hook metadata steal length invalid")
+        hooks.append({
+            "id": hid, "kind": kind, "kind_name": HOOK_KINDS[kind], "rva": rva,
+            "steal_len": steal_len, "site_va": site_va, "entry_stub": entry_stub,
+            "continuation": continuation, "target_va": target_va,
+            "expected": expected[:steal_len], "patch": patch[:steal_len],
+        })
+    return {"magic": magic, "version": version, "pid": pid, "process_created": created,
+            "module_base": module_base, "tramp_base": tramp_base,
+            "tramp_size": tramp_size, "common_entry": common_entry, "hooks": hooks}
 
 
 def write_config(path, out_path, capacity, probes, *, profile="phase_a", clock_path=None,

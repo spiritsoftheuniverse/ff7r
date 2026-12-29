@@ -177,12 +177,18 @@ def windows_process(pid, exe, *, camera_access=False, writable=False):
                       ("RegionSize",C.c_size_t),("State",W.DWORD),
                       ("Protect",W.DWORD),("Type",W.DWORD)]
         vq=bind("VirtualQueryEx",C.c_size_t,W.HANDLE,C.c_void_p,C.POINTER(MBI),C.c_size_t)
-        def private_region(at):
+        def private_region(at, length=1, *, allow_execute=False):
+            require(type(at) is int and type(length) is int and length > 0,
+                    "invalid memory region query")
             m=MBI()
-            require(vq(handle,at,C.byref(m),C.sizeof(m))==C.sizeof(m)
-                    and m.State==0x1000 and m.Type==0x20000 and m.Protect==4
+            if vq(handle,at,C.byref(m),C.sizeof(m))!=C.sizeof(m):
+                raise ValueError("VirtualQueryEx failed")
+            end=m.RegionSize and (m.BaseAddress+m.RegionSize)
+            allowed=(4,8,0x40,0x80) if allow_execute else (4,)
+            require(m.State==0x1000 and m.Type==0x20000 and m.Protect in allowed
                     and m.BaseAddress and m.AllocationBase
-                    and m.BaseAddress<=at<m.BaseAddress+m.RegionSize,
+                    and m.BaseAddress<=at and end
+                    and at+length<=end,
                     "target is not committed private PAGE_READWRITE memory")
             return [m.AllocationBase,m.BaseAddress,m.RegionSize]
         write=None
