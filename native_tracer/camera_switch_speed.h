@@ -13,15 +13,15 @@ constexpr float original_duration = 0.75f;
 constexpr uint32_t max_multiplier = 8;
 
 inline float absf(float n) { return n < 0.0f ? -n : n; }
-inline bool near(float a, float b, float epsilon) { return absf(a-b) <= epsilon; }
+inline bool within_tolerance(float a, float b, float epsilon) { return absf(a-b) <= epsilon; }
 struct Timing { float duration, progress, progress_copy, remaining, normalized; };
 inline bool coherent(const Timing& t) {
     return t.duration > 0.0f && t.duration <= original_duration &&
            t.progress >= 0.0f && t.progress <= 1.0f &&
            t.remaining >= 0.0f && t.remaining <= t.duration + 0.0001f &&
-           near(t.progress, t.progress_copy, 0.0001f) &&
-           near(t.remaining, (1.0f-t.progress)*t.duration, 0.0002f) &&
-           near(t.normalized, 1.0f-t.progress, 0.0002f);
+           within_tolerance(t.progress, t.progress_copy, 0.0001f) &&
+           within_tolerance(t.remaining, (1.0f-t.progress)*t.duration, 0.0002f) &&
+           within_tolerance(t.normalized, 1.0f-t.progress, 0.0002f);
 }
 // Only fresh init, never repeatedly divide a value already scaled.
 inline bool plan(const Timing& t, uint32_t speed, Timing& out) {
