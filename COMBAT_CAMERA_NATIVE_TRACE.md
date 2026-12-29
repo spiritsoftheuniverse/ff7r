@@ -1,238 +1,315 @@
-# Native combat camera execution trace (Phase A)
-
-## Status
-
-Instrumentation, local build, launch automation, regression tests and the trace
-analysis utility are implemented and tested locally. **No interactive gameplay
-was available in this environment, so no combat execution counts are reported
-here.** The capture commands below produce the raw JSONL needed to establish
-whether the known `CameraLeapTime` path is accountable during combat character
-switching and, if not, to proceed to the Phase B transform-writer target.
-
-No executable, save, asset, or gameplay parameter was modified. No asset was
-repackaged. UnrealProbe v13 behaviour is untouched.
+# Native combat camera execution trace (Phase A + Phase B)
 
 ## Executable fingerprint
 
 - Path: `F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe`
 - SHA-256: `752807180c4ed919667ff0ec163046410187e873888dd75248e78aaa72e363dc`
 - PE timestamp `0x6a16ced2`, image size `0x99d9000`, preferred base `0x140000000`.
-- All probe addresses are ASLR-relative RVAs from this image base.
+- All addresses below are ASLR-relative RVAs. Disk and live signatures are
+  validated before every attachment; every patched byte is restored on stop and
+  verified.
 
-## Instrumented probes (validated instruction boundaries)
+No gameplay parameter was changed. No asset was repackaged. No executable was
+permanently modified. UnrealProbe v13 functionality is preserved.
 
-Validation is performed on disk and again on the live loaded image before any
-patch. Every site is checked against .pdata function bounds, linear decoding
-from the enclosing function start, and exact stolen instruction bytes.
+## Phase A results (live capture)
 
-| Probe | Kind | RVA | Stolen bytes | Enclosing .pdata function | Purpose |
-| --- | --- | ---: | --- | --- | --- |
-| `scale_calc` | func entry | `0x10D2E20` | `b848000000` (5) | `0x10D2E20-0x10D2ED9` | camera leap scale function |
-| `scale_cfg_read_pre` | mid-function boundary | `0x10D2E7F` | `0fbe4845c5fa2ac1` (8) | `0x10D2E20-0x10D2ED9` | before signed byte load; `rax` is config pointer |
-| `scale_cfg_read_post` | mid-function boundary | `0x10D2E87` | `c5fa59c14883c448` (8) | `0x10D2E20-0x10D2ED9` | after byte load: `rcx` = signed byte value, `xmm0`=float(byte), `xmm1`=table float, `rax`=config pointer |
-| `interp_scale_call` | callsite | `0x10D1280` | `e89b1b0000` (5) | `0x10D11AC-0x10D140C` | calls `0x10D2E20` from interpolation function |
-| `interp_rate_div` | mid-function boundary | `0x10D1285` | `c5a25ec8c572594f04` (9) | `0x10D11AC-0x10D140C` | `vdivss xmm1,xmm11,xmm0` then `vmulss`; captures returned scale in `xmm0` |
-| `interp_entry` | func entry | `0x10D11AC` | `48895c2408` (5) | `0x10D11AC-0x10D140C` | candidate camera interpolation/update function |
-| `leader_update_entry` | func entry | `0xD4A7F0` | `488bc448895808` (7) | `0xD4A7F0-0xD4AD85` | leader-change camera update; `0xD4A980` is mid-function |
-| `leader_scale_call` | callsite | `0xD4A9FD` | `e81e843800` (5) | `0xD4A7F0-0xD4AD85` | calls `0x10D2E20` |
-| `leader_interp_call` | callsite | `0xD4AA30` | `e877673800` (5) | `0xD4A7F0-0xD4AD85` | calls `0x10D11AC` |
-| `default_leader_change_entry` | func entry | `0xD4AD88` | `488bc448895808` (7) | `0xD4AD88-0xD4B280` | `DefaultLeaderChange` distance-dependent parameter calculation |
-| `scale_caller_312061C` | callsite | `0x312061C` | `e8ff27fbfd` (5) | `0x31205B8-0x31206D9` | additional caller of `0x10D2E20` |
-| `scale_caller_3120696` | callsite | `0x3120696` | `e88527fbfd` (5) | `0x31205B8-0x31206D9` | additional caller of `0x10D2E20` |
+Three captures with the Phase A 12-probe profile, zero dropped events:
 
-Notes on correctness:
+| Probe | Baseline | Switching | Movement |
+| --- | ---: | ---: | ---: |
+| `default_leader_change_entry` (`0xD4AD88`) | 6 | 21 | 2 |
+| All other 11 Phase A probes | 0 | 0 | 0 |
 
-- `0xD4A980` is **not** a function start: .pdata places it inside the function
-  starting at `0xD4A7F0`. The probe is attached to the true start `0xD4A7F0`.
-- Function probes copy complete position-independent instructions into a nearby
-  trampoline. Callsite probes do not copy `E8 rel32`; their continuation pushes
-  the original return address and jumps to the original call target so the callee
-  sees the exact stack and return address.
-- `rcx` is recorded raw, never assumed to be `this`. `stack_top` is raw `[rsp]`
-  at the probe site; it is labelled `stack_top`, not `caller_rva`.
-- All probes log the same raw register snapshot: `rcx, rdx, r8, r9`, all general
-  registers, `rflags`, `xmm0_bits`..`xmm5_bits`, `rsp`, `stack_top`, thread ID
-  and a QPC timestamp.
+- Total: 29 executions of `0xD4AD88`; every one was called from callsite
+  **`0x1384F42`**, return address **`0x1384F47`** (enclosing `.pdata` function
+  `0x1384A40..0x1384F4C`).
+- Shared `RCX/RBX = 0x7FEDE0ED0B38`, thread `68968`, PID `94396`.
+- The CameraLeapTime scale function (`0x10D2E20`), interpolation function
+  (`0x10D11AC`), the `0xD4A7F0` update path and the other Phase A probes did
+  not execute in these windows. They are deprioritized for combat switching.
+- Baseline and movement also contain `0xD4AD88` executions; a hit is not by
+  itself proof of a player-initiated switch. Use pawn-change markers and the
+  invocation/state correlation in Phase B.
 
-## Static findings to test with the traces (not runtime-confirmed)
+## Phase B: confirmed caller and consumer chain
 
-These are the previously established static results that the Phase A trace is
-designed to confirm or reject:
+### Enclosing function `0x1384A40..0x1384F4C` (verified `.pdata` bounds)
 
-- Verified v13 pointer chain (unchanged):
-  `root = read_u64(module_base + 0x91D8580); owner = read_u64(root + 0x100);
-   config = read_u64(owner + 0x28); CameraLeapTime = read_i8(config + 0x45)`.
-- `0x10D2E20` returns `(float)(int8)config[+0x45] * table_float(+0x1C | default)`
-  (`vmulss xmm0,xmm0,xmm1` at `0x10D2E87`). The live byte was observed as `4`
-  in v12/v13 despite the serialized asset default being `3`.
-- `0xD4A7F0` calls `0x10D2E20` at `0xD4A9FD` only when `byte [rbx+0x3F0] != 0`
-  (guard at `0xD4A9F4`), then calls `0x10D11AC` at `0xD4AA30`.
-- `0x10D11AC` calls `0x10D2E20` at `0x10D1280`, then computes
-  `vdivss xmm1, xmm11, xmm0` at `0x10D1285` (`xmm11` loaded from VA
-  `0x145F09708`), followed by `vmulss xmm9, xmm1, [rdi+4]` and
-  `vmulss xmm8, xmm1, [rdi]`. Larger returned scale therefore means a smaller
-  per-step rate in this candidate path.
-- `0xD4AD88` outputs distance-dependent fields at `+0x90` (instant flag),
-  `+0x94` (capped rate), `+0x98` (cap), `+0x9C` (distance multiplier),
-  `+0xA0` (floored rate), `+0xA4` (floor), `+0xA8` (distance multiplier),
-  `+0xAC` (cleared word), `+0xAE` (enable byte).
-- Whether these paths execute during **combat character switching**, and
-  whether their inputs/outputs respond to pawn changes, is exactly what the
-  captured traces will decide. Continuous execution counts alone are not
-  treated as proof or disproof.
+Arguments at entry (Windows x64):
 
-## Instrumentation design
+- `RCX` = transition-state structure pointer; saved to `RBX` at `0x1384A7A`
+  and preserved as the structure base through the function (`rbx+offset`).
+- `RDX` = pointer to a 16-byte vector (used as `r15`; `[rdx]`, `[rdx+4]`,
+  `[rdx+8]`).
+- `R8` = pointer to a 16-byte vector (used as `r14`; copied with `vmovups`).
+- `R9` = pointer to a 16-byte vector (copied to `[rsp+0x50]` in the
+  initialization branch).
+- Stack arguments: `[entry_rsp+0x28]` and `[entry_rsp+0x30]` are pointers to
+  12-byte vectors (`rbp+0x60`/`rbp+0x68`); `[entry_rsp+0x38]` is a float
+  (`rbp+0x70`, loaded into `xmm7` at `0x1384A8F`).
+- The structure is caller-provided (not allocated inside this function);
+  caller sites include `0xD49ECE`, `0xD51043` and `0x15097D2`.
 
-- `native_tracer/tracer_agent.cpp` + `native_tracer/tracer_entry.s`: small x64
-  DLL with reversible inline hooks. Hooks are installed only by explicit
-  `TracerStart`; `TracerStopAndWrite` sets an inactive flag, restores every
-  original stolen byte, flushes the instruction cache, then writes the trace.
-- Bounded memory buffer (default 32768 events, max 65536); every hit updates
-  per-probe and per-thread counters even when the event buffer is full. Disk
-  output is deferred until stop.
-- High-resolution timestamps: `QueryPerformanceCounter` per event plus
-  `qpc_freq`, `start_qpc`/`end_qpc` and `GetSystemTimePreciseAsFileTime`
-  UTC anchors in header/footer. Analysis converts events to Unix seconds and
-  correlates with UnrealProbe `unix_s` pawn-change markers.
-- `tools/native_trace.py`: validates the disk SHA-256/PE identity/signatures and
-  instruction boundaries, verifies the live module and bytes, injects the DLL,
-  writes config, and exposes `validate`, `start`, `stop`, `status`, `unload`.
-- `tools/analyze_native_trace.py`: compares counts, per-thread counts, distinct
-  register/input/output values, transition counts and marker-window events
-  across baseline / switching / movement traces.
+Transition flag and initialization path:
 
-## Build
+- `0x1384A65` (`80b99000000000`): `cmp byte ptr [rcx+0x90],0`.
+- When `[state+0x90] == 0`, control goes to `0x1384EDD..0x1384F47` which
+  builds three 16-byte/four-word copies of the input vectors and calls
+  `0xD4AD88` at `0x1384F42` (`e8415e9cff`, target `0xD4AD88`).
+- After return at `0x1384F47` (`e996fbffff`, `jmp 0x1384AE2`), execution
+  continues at `0x1384AE2`, which consumes the calculated fields:
+  - `0x1384B2D` (`c5fa10b394000000`): `vmovss xmm6,[rbx+0x94]`
+  - `0x1384B3A` (`c5fa1083a0000000`): `vmovss xmm0,[rbx+0xA0]`
 
-Requires the local LLVM toolchain (`F:\Program Files\LLVM\bin`) and Windows SDK
-already present on this machine. No network or GitHub Actions is used.
+### Transition structure offsets (Phase B snapshot range +0x90..+0xAF)
+
+| Offset | Width/type | Meaning in disassembly |
+| --- | --- | --- |
+| `+0x90` | byte | transition flag read at `0x1384A65` |
+| `+0x94` | float32 | calculated parameter; loaded into `xmm6` at `0x1384B2D` |
+| `+0x98` | float32 | cap used by `0xD4AD88` (`min(dist*+0x9C, +0x98)`) |
+| `+0x9C` | float32 | distance multiplier for `+0x94` |
+| `+0xA0` | float32 | calculated parameter; loaded at `0x1384B3A`, saved to `[rbp+0x70]` at `0x1384B42` |
+| `+0xA4` | float32 | floor used by `0xD4AD88` (`max(dist*+0xA8, +0xA4)` when >0) |
+| `+0xA8` | float32 | distance multiplier for `+0xA0` |
+| `+0xAC` | byte | read at `0x1384CBC` (`cmp byte ptr [rbx+0xac],0`) |
+| `+0xAD` | byte | read at `0x1384D31` (`cmp byte ptr [rbx+0xad],0`) |
+| `+0xAE` | byte | gate read in `0xD4AD88` (`cmp byte ptr [rsi+0xae],0`) |
+
+### Arithmetic consuming `xmm6` (+0x94) and `[rbp+0x70]` (+0xA0)
+
+- `0x1384B05..0x1384B16`: compute `2π * xmm7 - π/2` (constants at
+  `0x145F098A8`=6.2831855, `0x145F098AC`=1.5707964) and call `sinf` via import
+  thunk `0x215DDCA`; then `0x1384B25/0x1384B35` compute
+  `xmm15 = 0.5 * sinf(2π*xmm7 - π/2) + 0.5` (component `0x145F09810` = 0.5).
+  This is a smooth sinusoidal weight, not a duration field.
+- `0x1384C9D` (`c4e201b9d6`): `vfmadd231ss xmm2,xmm15,xmm6` ->
+  `xmm2 = xmm2 + xmm15 * [state+0x94]`; result stored to `[rsp+0x38]`
+  (`0x1384CA2`, `c5fa11542438`) and the 16-byte camera position vector at
+  `[rsp+0x30]` is copied to `[rbx+0x30]` (`0x1384CAE`).
+- `0x1384E3B` (`c4e201b94570`): `vfmadd231ss xmm0,xmm15,[rbp+0x70]` ->
+  `xmm0 = xmm0 + xmm15 * [state+0xA0]`; result stored to `[rbx+0x84]`
+  (`0x1384E41`, `c5fa118384000000`); the other components go to `[rbx+0x88]`
+  and `[rbx+0x8C]` at `0x1384E49/0x1384E53`.
+
+**Conclusion:** `+0x94` and `+0xA0` are **additive distance/offset components**
+scaled by the sinusoidal interpolation weight. They are not interpolation
+durations, divisors, or rates. They are derived from distance by `0xD4AD88`:
+`+0x94 = min(distance * +0x9C, +0x98)` and
+`+0xA0 = max(distance * +0xA8, +0xA4)` (normal branch).
+
+## Phase B native tracer profile
+
+`native_trace.py --profile phase_b` installs only the 8 confirmed caller/consumer
+sites, not the 11 inactive Phase A sites. `phase_b_input` (documented below)
+extends this with the SetPartyLeaderType trigger chain and pre-trigger ring:
+
+| Probe | Kind | RVA | Stolen bytes | Flags/role |
+| --- | --- | ---: | --- | --- |
+| `transition_func_entry` | func | `0x1384A40` | `488bc448895808` (7) | starts per-thread invocation; snapshot `+0x90..+0xAF`; args RDX/R8/R9 |
+| `transition_flag_read` | func | `0x1384A65` | `80b99000000000` (7) | snapshot `+0x90..+0xAF` |
+| `transition_param_94_read` | func | `0x1384B2D` | `c5fa10b394000000` (8) | snapshot |
+| `transition_param_a0_read` | func | `0x1384B3A` | `c5fa1083a0000000` (8) | snapshot |
+| `transition_fma_z_result` | func | `0x1384CA2` | `c5fa11542438` (6) | after `vfmadd231ss xmm2,xmm15,xmm6` |
+| `transition_fma_vec_result` | func | `0x1384E41` | `c5fa118384000000` (8) | after `vfmadd231ss xmm0,xmm15,[rbp+0x70]` |
+| `transition_pre_init` | call | `0x1384F42` | `e8415e9cff` (5) | saves RCX; before snapshot; arg vectors RDX/R8/R9 |
+| `transition_post_init` | jmp | `0x1384F47` | `e996fbffff` (5) | after return; uses saved struct pointer, never assumes RCX survived |
+
+Snapshot details:
+
+- Bounded 32-byte snapshot at `state_ptr + 0x90` before/after the call and at
+  each parameter/consumer probe. Pointer validity is checked with
+  `VirtualQuery` over the whole range before copying; invalid/unmapped ranges
+  produce no snapshot and never crash the target.
+- Per-thread invocation id is created at `transition_func_entry` (`0x1384A40`)
+  and reused for all probes in that invocation. `transition_pre_init` stores
+  the structure pointer from RCX; `transition_post_init` loads that saved
+  pointer instead of current RCX.
+- RDX/R8/R9 argument vectors are captured as bounded 16-byte reads at the
+  function entry and pre-init callsite. The static bounds come from
+  `vmovups xmm0,[rdx/r8/r9]` in the function/disassembly.
+- `kind=jmp` support was added for `0x1384F47` so the original relative jump is
+  relocated to an absolute continuation instead of being copied verbatim.
+- Shared high-resolution clock: while active, the DLL updates a 64-byte
+  seqlock file `native_clock_shared.bin` (QPC, UTC FILETIME, QPC frequency, PID)
+  at ~1 ms cadence. UnrealProbe `probe/clock.lua` reads it when emitting
+  `recording_start`, pawn-change and manual markers and stores `native_clock`
+  in the capture. Analysis matches marker QPC directly to native event QPC;
+  coarse `unix_s` is only a fallback when no shared clock was present.
+
+## Python controller fixes
+
+- `print_json` now uses `default=str`, fixing WindowsPath JSON serialization
+  (regression test covers nested `Path` values).
+- Removed `ctypes.WinError` from the `except` tuple; `ctypes.WinError` is a
+  factory returning an `OSError`, not an exception class. Regression test raises
+  `ctypes.WinError(5)` and verifies `main()` returns 1 instead of crashing.
+
+## Local verification (passed)
+
+- `native_tracer/build.ps1`: builds `UnrealProbeNativeTracer.dll`.
+- `tools/test_native_tracer.ps1`: 13 unit tests + 1 native integration test.
+- Integration test (mock x64 target, `/Od`):
+  - validates function, call and jmp relocation;
+  - verifies per-thread invocation pre/post pairing and saved struct pointer;
+  - verifies valid 16-byte snapshot contents and invalid-snapshot rejection;
+  - verifies shared clock file updates and seqlock parsing;
+  - verifies target checksum/exit 0 (register preservation) and exact byte
+    restoration of every patched site.
+- **No Phase B combat capture was run in this environment**; live counts for
+  the Phase B probes remain to be collected with the commands below.
+
+## Exact local commands
+
+Build and tests:
 
 ```powershell
 cd F:\dev\ff7r
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native_tracer\build.ps1
-```
-
-Output: `native_tracer\build\UnrealProbeNativeTracer.dll` (gitignored build
-artifact). Automated regression tests:
-
-```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test_native_tracer.ps1
+py -3 .\tools\native_trace.py validate --profile phase_b_input
 ```
 
-The unit tests validate the pinned executable/probe signatures, config/mapping
-round-trip, and analysis logic. The integration test compiles a local mock x64
-target process, injects the DLL, verifies events and register snapshots are
-captured from function-entry and callsite hooks, stops tracing, and verifies
-every patched byte was restored.
-
-## Capture procedure (three independent scenarios)
-
-Prerequisite: game running in a real battle with at least two controllable
-party members (for the switching capture). Ensure the v13 experimental
-containers are removed. **Restore `CameraLeapTime` to its original value (3 or
-4) before baseline evidence.** `run_native_capture.ps1` performs a read-only
-preflight with `tools/camera_leap_runtime.py` and refuses to run if the live
-value is `1` or another unexpected value. If a v13 journal is still applied,
-restore it first with the existing v13 command (`--restore`), not this tool.
-
-Each command starts the native tracer, waits the countdown, records for the
-given duration, stops, restores all code bytes and prints the JSONL paths.
-In UnrealProbe press `F8` when recording starts and `F10` near the end; keep
-`F7` (UFunction hooks) detached. Keep the game stationary in menus/loading and
-do not switch scenes while recording.
-
-### 1. Stationary combat baseline
+Deploy the updated UnrealProbe Lua (adds shared-clock marker timestamps); close
+the game first:
 
 ```powershell
-cd F:\dev\ff7r
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 `
-  -Scenario baseline -DurationSeconds 30
+powershell -NoProfile -ExecutionPolicy Bypass -File .\DEPLOY.ps1
 ```
 
-In game: stand still in battle. Do not switch characters and do not move.
-
-### 2. Repeated combat character switching
+Capture (game running in a real battle, original `CameraLeapTime` 3 or 4, F7
+detached; press F8 at recording start and F10 near the end):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 `
-  -Scenario switching -DurationSeconds 45
+# Ensure CameraLeapTime is original (read-only; refuses if still 1)
+$exe = "F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe"
+$gamePid = (Get-Process | Where-Object { $_.Path -eq $exe } | Select-Object -First 1).Id
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe
+
+# Phase B input-driven scenarios (default Profile is phase_b_input)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 -Profile phase_b_input -Scenario baseline  -DurationSeconds 30
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 -Profile phase_b_input -Scenario switching -DurationSeconds 45
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 -Profile phase_b_input -Scenario movement  -DurationSeconds 30
 ```
 
-In game: switch Cloud -> Tifa -> Barret -> Cloud repeatedly with about **2
-seconds of settling time between switches** (allow the camera transition to
-finish before the next switch).
+The launcher's `OutDir` must match UnrealProbe's configured `capture_dir` so
+both read/write `native_clock_shared.bin` in the same folder (both default to
+`F:\dev\ff7r\captures`).
 
-### 3. Ordinary controlled-character movement (no switching)
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 `
-  -Scenario movement -DurationSeconds 30
-```
-
-In game: walk/run/strafe/dodge with the currently controlled character. Do not
-switch characters.
-
-If a manual start/stop is preferred (explicit controls), the underlying commands
-are:
-
-```powershell
-$pid = (Get-Process ff7rebirth_).Id
-py -3 .\tools\native_trace.py validate
-py -3 .\tools\native_trace.py start --pid $pid --out .\captures\native_switching_$pid.jsonl
-# perform scenario, then:
-py -3 .\tools\native_trace.py stop --pid $pid
-py -3 .\tools\native_trace.py status --pid $pid
-```
-
-`stop` verifies every probe's original bytes are restored. `unload` is optional
-after `stop`; leaving the inert DLL mapped is harmless.
-
-## Analysis
-
-Match each native trace with its UnrealProbe capture:
+Analyze with the matching UnrealProbe captures:
 
 ```powershell
 py -3 .\tools\analyze_native_trace.py `
   --trace baseline=.\captures\native_baseline_<pid>_<stamp>.jsonl --capture baseline=.\captures\capture_<...>.jsonl `
   --trace switching=.\captures\native_switching_<pid>_<stamp>.jsonl --capture switching=.\captures\capture_<...>.jsonl `
   --trace movement=.\captures\native_movement_<pid>_<stamp>.jsonl --capture movement=.\captures\capture_<...>.jsonl `
-  --out .\captures\native_trace_report.json
+  --out .\captures\native_trace_phase_b_report.json
 ```
 
-The report provides per-probe execution counts/rates, per-thread counts,
-distinct values and change counts for `rcx/rdx/r8/r9/rax/xmm0..3/stack_top`,
-events inside pawn-change marker windows, and a cross-scenario
-`switch_sensitive_fields` comparison. Interpret results as follows:
+The report includes per-probe counts/rates, high-resolution marker windows
+(`clock_source: native_clock_qpc`), `transition_pairs` (pre/post snapshot
+deltas per invocation and duration in ms), and `transition_events`.
 
-- If `scale_calc` executes at a similar rate in all three and its arguments
-  (`rcx` config pointer, `xmm0/xmm1` values) do not change with switching, the
-  CameraLeapTime scale path is not accountable for the combat transition and
-  should be deprioritized for the combat-switch modification.
-- If a continuously executing function shows changed inputs/outputs only in the
-  switching trace, treat that change (not raw count) as the signal.
-- If `leader_update_entry` or `interp_entry` execution or their arguments track
-  pawn-change markers, Phase A identifies the candidate native transition path.
+Manual start/stop if not using the launcher:
 
-## Execution counts from this environment
+```powershell
+py -3 .\tools\native_trace.py start --pid $gamePid --profile phase_b_input --out .\captures\native_phaseb_$gamePid.jsonl
+# perform capture, then:
+py -3 .\tools\native_trace.py stop --pid $gamePid --out .\captures\native_phaseb_$gamePid.jsonl
+py -3 .\tools\native_trace.py status --pid $gamePid --exe $exe
+```
 
-None. No interactive combat session was run and no counts are fabricated. The
-capture commands above are required to fill the execution-count table and to
-confirm or reject the static call-chain hypothesis.
+## Input-driven Phase B (`phase_b_input` profile)
 
-## Next implementation target (Phase B, pending Phase A traces)
+### Resolved `SetPartyLeaderType` implementation and argument mapping
 
-If the CameraLeapTime path is not accountable, the next target is the actual
-combat camera transform producer:
+Static resolution from the pinned executable:
 
-1. Resolve live `EndPlayerCameraManager -> MainCameraActor -> RootComponent`
-   using runtime reflection/verified offsets, not serialized export offsets.
-2. Resolve the live `RelativeLocation`/transform storage address.
-3. Trace writes to that storage during switching and classify writer return
-   addresses (final copy, collision correction, shake, follow, leader-change
-   interpolation, POV update).
-4. Walk back from the confirmed writer to the intermediate-position calculator
-   and extend the probe configuration for that function/callsite. The tracer
-   itself already accepts arbitrary verified probe specs; only the new probe
-   table and validation signatures need to be added once the target is known.
+- Reflected UFunction lazy getter for `SetPartyLeaderType`: `0x143CFF068`
+  (returns the cached `UFunction*`; table entry `0x14610B1A8`). Not instrumented.
+- Reflected UFunction exec wrapper: **`0x143D004D4`** (table entry
+  `0x146703BD0` with the name pointer; re-exported in the reflection table at
+  `0x146E40B60`).
+  - Parses the three serialized UFunction parameters from `FFrame*` in RDX
+    through helpers `0x141998680` / `0x1419986DC`.
+  - After parsing, at `0x143D005AA..0x143D005C3` it calls native
+    `0x140F89A30` with the verified mapping:
+    - `CL` = first parameter byte = `EPlayerType InLeader`
+    - `DL` = second parameter bool = `bIsInputTrigered`
+    - `R8B` = third parameter bool = `bForce`
+  - This was established from disassembly, not by assuming the wrapper shares
+    the native calling convention (RDX is `FFrame*` at wrapper entry, not
+    `bIsInputTrigered`).
+- Native implementation: **`0x140F89A30`**.
+  - `DIL = R8B` (`bForce`), `SIL = DL` (`bIsInputTrigered`), checks singleton
+    pointer `[base+0x91E8510]` non-null, copies `DL = CL` (`InLeader`) and
+    calls `0x1409AE1E8` (`CL=0`, `DL=InLeader`) to resolve the player/actor
+    entry.
+  - Loads `RCX = [base+0x91E8510]` (party singleton), `RDX = resolved actor`,
+    `R8B = bIsInputTrigered`, `R9B = bForce`, then calls core
+    `0x140F8AD68` at callsite **`0x140F89A6C`**.
+- Original leader identity: `GetPartyLeaderType` native `0x14092E134` reads
+  `byte [[base+0x91E8510] + 0x150]` (returns `0x10` NONE if singleton is
+  null). A bounded snapshot of `party_singleton + 0x150` at
+  `set_leader_core_call` therefore records the original leader before the
+  core call runs.
+- `EPlayerType` (EndDataBase_enums.hpp): CLOUD=0, BARRET=1, TIFA=2, AERITH=3,
+  REDXIII=4, YUFFIE=5, CAITSITH=6, ZACK=7, SEPHIROTH=8, VINCENT=9, CID=10,
+  Reserve_1..3=12..14, MAX/ALL=15, NONE=16.
 
-This is intentionally not guessed here; Phase A evidence decides whether it is
-needed.
+### Input-driven probes and trigger behavior
+
+`tools/native_probe_specs.py` profile `phase_b_input` (12 probes; the inactive
+Phase A probes are not installed):
+
+| Probe | RVA | Kind | Role |
+| --- | ---: | --- | --- |
+| `set_leader_ufunction_entry` | `0x3D004D4` | func | UFunction wrapper entry; starts per-thread invocation and **arms trigger** |
+| `set_leader_wrapper_call_native` | `0x3D005C3` | call | wrapper calls native `0x140F89A30`; logs CL/DL/R8B argument mapping |
+| `set_leader_native_entry` | `0x140F89A30` | func | native entry; alias **trigger** for direct calls |
+| `set_leader_core_call` | `0x140F89A6C` | call | calls core `0x140F8AD68`; snapshots `[RCX+0x150]` (original leader) and logs requested actor in RDX |
+| `transition_func_entry` | `0x1384A40` | func | camera caller entry; `SET_STRUCT_PTR` + snapshot `+0x90..+0xAF` + arg vectors; shares input invocation id |
+| `transition_flag_read` | `0x1384A65` | func | `+0x90` flag read snapshot |
+| `transition_param_94_read` | `0x1384B2D` | func | `+0x94` read into xmm6 snapshot |
+| `transition_param_a0_read` | `0x1384B3A` | func | `+0xA0` read snapshot |
+| `transition_fma_z_result` | `0x1384CA2` | func | after `xmm2 += xmm15 * xmm6` |
+| `transition_fma_vec_result` | `0x1384E41` | func | after `xmm0 += xmm15 * [rbp+0x70]` |
+| `transition_pre_init` | `0x1384F42` | call | before `0xD4AD88`; snapshots `+0x90..+0xAF`, saves struct ptr, arg vectors |
+| `transition_post_init` | `0x1384F47` | jmp | after `0xD4AD88` returns; uses saved struct ptr, not current RCX |
+
+Pre-trigger ring:
+
+- `pre_trigger=128` by default for `phase_b_input`. Before any trigger hit,
+  events are written into a bounded ring buffer (chronological flush later);
+  the first `set_leader_ufunction_entry` or `set_leader_native_entry` hit
+  marks the trigger, flushes retained pre-trigger events, then records the
+  trigger and subsequent events into the main bounded buffer.
+- Triggering is unconditional on call entry and does **not** test
+  `bIsInputTrigered`; its semantics (manual switch vs automatic reassignment)
+  are to be established from the captured boolean values.
+- Footer fields: `triggered`, `trigger_qpc`, `trigger_seq`, `trigger_probe`,
+  `pre_trigger_capacity`, `pre_trigger_events_kept`, `pre_trigger_dropped`.
+- Analysis `leader_sequences` decodes requested leader, `bIsInputTrigered`,
+  `bForce`, original leader, requested actor pointer, input dispatch time,
+  core call time and camera initialization/termination deltas in ms.
+- The camera before/after snapshots of `DefaultLeaderChange` remain in place.
+
+`bIsInputTrigered` is captured but not used as a gate or trigger condition.
+`phase_b_input` triggers on every wrapper/native entry, so initial captures can
+establish whether it reliably distinguishes manual combat switching from
+automatic leader reassignment.
+
+## Open questions / next target
+
+- Live Phase B capture must establish whether `0x1384A40` executes
+  continuously during the camera transition and how often each consumer hit
+  occurs relative to pawn-change markers.
+- The exact downstream meaning of the two output vectors (`[rbx+0x30]` and
+  `[rbx+0x84..0x8C]`) and the transition activation/termination predicates
+  beyond `+0x90`, `+0xAC`, `+0xAD`, `+0xAE` needs the paired before/after
+  snapshots from a switching capture.
+- Once paired snapshots establish the transition-specific state and consumer
+  chain, a minimal reversible runtime modification can be chosen without
+  affecting ordinary camera movement, lock-on, abilities, exploration or
+  collision.

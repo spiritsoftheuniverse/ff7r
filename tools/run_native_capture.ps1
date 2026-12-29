@@ -7,6 +7,7 @@ param(
     [ValidateRange(5, 120)][int]$DurationSeconds = 30,
     [ValidateRange(0, 30)][int]$CountdownSeconds = 5,
     [ValidateRange(256, 65536)][int]$Capacity = 32768,
+    [ValidateSet('phase_a', 'phase_b', 'phase_b_input')][string]$Profile = 'phase_b_input',
     [switch]$SkipCameraLeapCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -37,7 +38,7 @@ if (!$SkipCameraLeapCheck.IsPresent) {
     }
     Write-Host "CameraLeapTime live value = $($state.live_value) (original; baseline condition satisfied)"
 }
-& py -3 $tool validate --exe $Exe | Out-Null
+& py -3 $tool validate --exe $Exe --profile $Profile | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'executable validation failed' }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
@@ -55,7 +56,9 @@ switch ($Scenario) {
         Write-Host 'Move the currently controlled character (walk/run/strafe). Do NOT switch characters.'
     }
 }
-Write-Host 'In UnrealProbe: press F8 to start the JSONL capture when recording begins; keep F7 (UFunction hooks) detached.'
+Write-Host "Profile: $Profile. In UnrealProbe: press F8 to start the JSONL capture when recording begins; keep F7 (UFunction hooks) detached."
+Write-Host 'Markers read the shared high-resolution clock file native_clock_shared.bin from the UnrealProbe capture directory.'
+Write-Host 'phase_b_input records a pre-trigger ring and only flushes around SetPartyLeaderType dispatch hits; press D-pad Left/Right during the window.'
 Write-Host "The native tracer starts in $CountdownSeconds s and runs for $DurationSeconds s."
 Write-Host 'Press F10 near the end to export the matching UnrealProbe capture.'
 for ($i = $CountdownSeconds; $i -gt 0; $i--) {
@@ -63,7 +66,7 @@ for ($i = $CountdownSeconds; $i -gt 0; $i--) {
     Start-Sleep -Seconds 1
 }
 Write-Host "Starting: $out"
-& py -3 $tool start --pid $gamePid --exe $Exe --out $out --capacity $Capacity
+& py -3 $tool start --pid $gamePid --exe $Exe --out $out --capacity $Capacity --profile $Profile
 if ($LASTEXITCODE -ne 0) { throw 'native tracer start failed' }
 Write-Host "RECORDING ($DurationSeconds s). Perform the scenario now."
 Start-Sleep -Seconds $DurationSeconds

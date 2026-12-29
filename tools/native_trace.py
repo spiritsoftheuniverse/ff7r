@@ -21,7 +21,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_probe_specs import (MAX_IMAGE, PE_SIZE, PE_TIMESTAMP, PREFERRED_BASE,
-                                PROBES, SHA256)
+                                PROBES, PROFILES, SHA256)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "native_tracer" / "build" / "UnrealProbeNativeTracer.dll"
@@ -146,7 +146,8 @@ def delegated_exports(data):
     return result
 
 
-def validate_disk(exe_path, use_capstone=True):
+def validate_disk(exe_path, profile="phase_b", use_capstone=True):
+    specs = PROFILES[profile]
     data = Path(exe_path).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     require(digest == SHA256, "executable SHA-256 mismatch")
@@ -157,11 +158,13 @@ def validate_disk(exe_path, use_capstone=True):
     if use_capstone:
         try:
             import capstone
+            from capstone.x86 import X86_OP_MEM, X86_REG_RIP
         except ImportError as exc:
             raise ValueError("capstone is required for instruction-boundary validation") from exc
         md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.detail = True
     results = []
-    for spec in PROBES:
+    for spec in specs:
         rva = spec["rva"]
         n = spec["steal_len"]
         expected = bytes.fromhex(spec["expected"])
@@ -173,12 +176,14 @@ def validate_disk(exe_path, use_capstone=True):
                 f"{spec['name']}: disk bytes mismatch at {rva:#x}: {actual.hex()} != {expected.hex()}")
         fn = pe.function_of(rva)
         require(fn is not None, f"{spec['name']}: no .pdata function covers {rva:#x}")
-        if spec["kind"] == "call":
-            require(n == 5 and actual[0] == 0xE8, f"{spec['name']}: not a 5-byte rel32 call")
+        if spec["kind"] in ("call", "jmp"):
+            opcode = 0xE8 if spec["kind"] == "call" else 0xE9
+            require(n == 5 and actual[0] == opcode,
+                    f"{spec['name']}: not a 5-byte rel32 {spec['kind']}")
             rel, = struct.unpack_from("<i", actual, 1)
             target = rva + 5 + rel
             require(target == spec["target_rva"],
-                    f"{spec['name']}: call target {target:#x} != {spec['target_rva']:#x}")
+                    f"{spec['name']}: {spec['kind']} target {target:#x} != {spec['target_rva']:#x}")
         if md is not None:
             # Prove the site is reachable by linear decoding from the function start.
             if rva != fn[0]:
@@ -194,18 +199,31 @@ def validate_disk(exe_path, use_capstone=True):
                 if span > n:
                     break
             require(span == n, f"{spec['name']}: steal_len {n} splits an instruction (decoded {span})")
-            if spec["kind"] == "call":
+            if spec["kind"] in ("call", "jmp"):
                 ins = next(md.disasm(actual, 0x140000000 + rva))
-                require(ins.mnemonic == "call" and ins.size == 5, f"{spec['name']}: decoded not call")
+                require(ins.mnemonic == spec["kind"] and ins.size == 5,
+                        f"{spec['name']}: decoded not {spec['kind']}")
+            elif spec["kind"] == "func":
+                # Copied stolen instructions must be position-independent.
+                for ins in md.disasm(actual, 0x140000000 + rva):
+                    require(ins.group(capstone.CS_GRP_JUMP) == 0 and ins.group(capstone.CS_GRP_CALL) == 0,
+                            f"{spec['name']}: relative branch inside stolen instructions")
+                    for op in ins.operands:
+                        if op.type == X86_OP_MEM:
+                            require(op.mem.base != X86_REG_RIP,
+                                    f"{spec['name']}: RIP-relative instruction cannot be relocated as-is")
         results.append({
             "name": spec["name"], "kind": spec["kind"], "rva": f"0x{rva:x}",
             "rva_int": rva, "steal_len": n, "expected": actual.hex(),
             "target_rva": f"0x{spec['target_rva']:x}",
+            "flags": spec.get("flags", 0),
+            "snap_off": f"0x{spec.get('snap_off', 0):x}",
+            "snap_len": spec.get("snap_len", 0),
             "enclosing_function": f"0x{fn[0]:x}-0x{fn[1]:x}",
             "function_start": rva == fn[0],
         })
-    return {"sha256": digest, "timestamp": f"0x{pe.stamp:x}", "size": f"0x{pe.size:x}",
-            "image_base": f"0x{pe.base:x}", "probes": results}
+    return {"profile": profile, "sha256": digest, "timestamp": f"0x{pe.stamp:x}",
+            "size": f"0x{pe.size:x}", "image_base": f"0x{pe.base:x}", "probes": results}
 
 
 # ---------------------------------------------------------------------------
@@ -506,10 +524,16 @@ def read_ctl(view):
             "error": err_raw.decode("utf-8", "replace"), "config_path": cfg}
 
 
-def write_config(path, out_path, capacity, probes):
-    lines = [f"output={Path(out_path).resolve()}", f"sha256={SHA256}", f"capacity={capacity}"]
+def write_config(path, out_path, capacity, probes, *, profile="phase_a", clock_path=None,
+                 pre_trigger=0):
+    lines = [f"output={Path(out_path).resolve()}", f"sha256={SHA256}",
+             f"capacity={capacity}", f"profile={profile}", f"pre_trigger={int(pre_trigger)}"]
+    if clock_path:
+        lines.append(f"clock_path={Path(clock_path).resolve()}")
     for spec in probes:
-        lines.append("probe={name}|{kind}|0x{rva:x}|{steal_len}|0x{target_rva:x}|{expected}".format(**spec))
+        lines.append("probe={name}|{kind}|0x{rva:x}|{steal_len}|0x{target_rva:x}|{expected}|{flags}|{snap_off}|{snap_len}".format(
+            flags=spec.get("flags", 0), snap_off=spec.get("snap_off", 0),
+            snap_len=spec.get("snap_len", 0), **spec))
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -520,15 +544,52 @@ def parse_config(path):
             cfg["output"] = line[7:]
         elif line.startswith("sha256="):
             cfg["sha256"] = line[7:]
+        elif line.startswith("profile="):
+            cfg["profile"] = line[8:]
+        elif line.startswith("clock_path="):
+            cfg["clock_path"] = line[11:]
         elif line.startswith("capacity="):
             cfg["capacity"] = int(line[9:])
+        elif line.startswith("pre_trigger="):
+            cfg["pre_trigger"] = int(line[12:])
         elif line.startswith("probe="):
             parts = line[6:].split("|")
-            if len(parts) == 6:
-                cfg["probes"].append({"name": parts[0], "kind": parts[1],
-                                      "rva": int(parts[2], 16), "steal_len": int(parts[3]),
-                                      "target_rva": int(parts[4], 16), "expected": parts[5]})
+            if len(parts) in (6, 9):
+                item = {"name": parts[0], "kind": parts[1],
+                        "rva": int(parts[2], 16), "steal_len": int(parts[3]),
+                        "target_rva": int(parts[4], 16), "expected": parts[5],
+                        "flags": int(parts[6]) if len(parts) == 9 else 0,
+                        "snap_off": int(parts[7]) if len(parts) == 9 else 0,
+                        "snap_len": int(parts[8]) if len(parts) == 9 else 0}
+                cfg["probes"].append(item)
     return cfg
+
+
+def probes_from_config(cfg_path, fallback_profile="phase_b"):
+    if cfg_path and Path(cfg_path).exists():
+        try:
+            parsed = parse_config(cfg_path)
+            if parsed["probes"]:
+                return parsed["probes"], parsed
+        except (OSError, ValueError):
+            pass
+    return PROFILES[fallback_profile], {"probes": PROFILES[fallback_profile], "profile": fallback_profile}
+
+
+CLOCK_MAGIC = 0x434C4B31
+CLOCK_VERSION = 1
+
+
+def parse_shared_clock(raw):
+    """Parse the 64-byte shared clock seqlock file written by the tracer DLL."""
+    require(len(raw) == 64, "shared clock record must be 64 bytes")
+    seq1, qpc, utc_ft, qpc_freq, magic, version, pid, _reserved = struct.unpack("<QQQQIIQQ", raw[:56])
+    seq2, = struct.unpack_from("<Q", raw, 0)
+    require(seq1 == seq2 and seq1 % 2 == 0, "shared clock seqlock changed while reading")
+    require(magic == CLOCK_MAGIC, "shared clock magic mismatch")
+    require(version == CLOCK_VERSION, "shared clock version mismatch")
+    require(qpc > 0 and utc_ft > 0 and qpc_freq > 0 and pid > 0, "shared clock fields invalid")
+    return {"seq": seq1, "qpc": qpc, "utc_ft": utc_ft, "qpc_freq": qpc_freq, "pid": pid}
 
 
 def ensure_dll(dll_path):
@@ -543,26 +604,33 @@ def ensure_dll(dll_path):
 
 
 def print_json(obj):
-    print(json.dumps(obj, indent=2, sort_keys=True))
+    print(json.dumps(obj, indent=2, sort_keys=True, default=str))
 
 
 def cmd_validate(a):
-    result = validate_disk(a.exe)
+    result = validate_disk(a.exe, profile=a.profile)
     print_json(result)
     return 0
 
 
 def cmd_start(a):
-    info = validate_disk(a.exe)
+    specs = PROFILES[a.profile]
+    info = validate_disk(a.exe, profile=a.profile)
     dll = ensure_dll(a.dll)
     out_path = Path(a.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path = out_path.with_suffix(out_path.suffix + ".config.txt")
     capacity = max(256, min(65536, a.capacity))
-    write_config(cfg_path, out_path, capacity, PROBES)
+    clock_path = Path(a.clock_path).resolve() if a.clock_path else out_path.parent / "native_clock_shared.bin"
+    pre_trigger = a.pre_trigger
+    if pre_trigger is None:
+        pre_trigger = 128 if a.profile == "phase_b_input" else 0
+    pre_trigger = max(0, min(4096, int(pre_trigger)))
+    write_config(cfg_path, out_path, capacity, specs, profile=a.profile,
+                 clock_path=clock_path, pre_trigger=pre_trigger)
     with Target(a.pid, a.exe) as t:
         disk_pe = PE(Path(a.exe).read_bytes())
-        t.verify_live(disk_pe, PROBES)
+        t.verify_live(disk_pe, specs)
         handle, view, k32 = open_or_create_ctl(a.pid)
         try:
             write_ctl_config(view, k32, cfg_path)
@@ -570,13 +638,16 @@ def cmd_start(a):
             modbase = mod[0] if isinstance(mod, tuple) else mod
             rc = t.call_dll(dll, "TracerStart")
             state = read_ctl(view)
-            live_after = t.probe_bytes_live(PROBES)
-            patched = [p["name"] for p in PROBES if live_after[p["name"]] != p["expected"]]
+            live_after = t.probe_bytes_live(specs)
+            patched = [p["name"] for p in specs if live_after[p["name"]] != p["expected"]]
             result = {"status": "started" if rc == 0 and state["status"] == 1 else "error",
                       "return_code": rc, "state": state, "dll_base": f"0x{modbase:x}",
-                      "output": str(out_path), "config": str(cfg_path),
-                      "probes": len(PROBES), "patched_probe_count": len(patched),
-                      "capacity": capacity}
+                      "profile": a.profile, "output": str(out_path), "config": str(cfg_path),
+                      "clock_path": str(clock_path), "probes": len(specs),
+                      "patched_probe_count": len(patched), "patched_probes": patched,
+                      "capacity": capacity, "pre_trigger": pre_trigger,
+                      "validation": {"profile": info["profile"],
+                                     "probe_count": len(info["probes"])}}
             print_json(result)
             return 0 if result["status"] == "started" else 1
         finally:
@@ -592,16 +663,14 @@ def cmd_stop(a):
             before = read_ctl(view)
             rc = t.call_dll(dll, "TracerStopAndWrite")
             state = read_ctl(view)
-            live = t.probe_bytes_live(PROBES)
-            mismatches = [p["name"] for p in PROBES if live[p["name"]] != p["expected"]]
-            out = a.out
             cfg_path = state.get("config_path") or before.get("config_path")
+            specs, parsed_cfg = probes_from_config(cfg_path, a.profile)
+            live = t.probe_bytes_live(specs)
+            mismatches = [p["name"] for p in specs if live[p["name"]] != p["expected"]]
+            out = a.out
+            if not out and cfg_path and Path(cfg_path).exists():
+                out = parsed_cfg.get("output")
             footer = None
-            if a.out:
-                out = a.out
-            elif cfg_path and Path(cfg_path).exists():
-                parsed = parse_config(cfg_path)
-                out = parsed.get("output")
             if out and Path(out).exists():
                 try:
                     lines = Path(out).read_text(encoding="utf-8").splitlines()
@@ -610,7 +679,9 @@ def cmd_stop(a):
                     footer = {"parse_error": str(exc)}
             result = {"status": "stopped" if rc == 0 and state["status"] == 2 else "error",
                       "return_code": rc, "state": state, "restored": not mismatches,
-                      "restore_mismatches": mismatches, "output": out, "footer": footer}
+                      "restore_mismatches": mismatches, "output": out, "footer": footer,
+                      "profile": parsed_cfg.get("profile", a.profile),
+                      "clock_path": parsed_cfg.get("clock_path")}
             if a.unload:
                 result["unloaded"] = t.unload_dll(dll)
             print_json(result)
@@ -626,9 +697,10 @@ def cmd_status(a):
         state = read_ctl(view)
         result = {"pid": a.pid, "state": state}
         if a.exe:
+            specs, _ = probes_from_config(state.get("config_path"), a.profile)
             with Target(a.pid, a.exe) as t:
-                live = t.probe_bytes_live(PROBES)
-                result["patched_probes"] = [p["name"] for p in PROBES
+                live = t.probe_bytes_live(specs)
+                result["patched_probes"] = [p["name"] for p in specs
                                            if live[p["name"]] != p["expected"]]
         print_json(result)
         return 0
@@ -657,6 +729,7 @@ def parse(argv=None):
     exe_default = r"F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe"
     v = sub.add_parser("validate", help="verify disk SHA-256, signatures and boundaries")
     v.add_argument("--exe", type=Path, default=Path(exe_default))
+    v.add_argument("--profile", choices=sorted(PROFILES), default="phase_b")
     v.set_defaults(func=cmd_validate)
     s = sub.add_parser("start", help="inject (if needed) and install reversible probes")
     s.add_argument("--pid", type=int, required=True)
@@ -664,6 +737,10 @@ def parse(argv=None):
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--dll", type=Path, default=DEFAULT_DLL)
     s.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    s.add_argument("--profile", choices=sorted(PROFILES), default="phase_b")
+    s.add_argument("--clock-path", type=Path, default=None)
+    s.add_argument("--pre-trigger", type=int, default=None,
+                   help="pre-trigger ring event count (default 128 for phase_b_input, else 0)")
     s.set_defaults(func=cmd_start)
     st = sub.add_parser("stop", help="restore all patched bytes and write the JSONL trace")
     st.add_argument("--pid", type=int, required=True)
@@ -671,10 +748,12 @@ def parse(argv=None):
     st.add_argument("--dll", type=Path, default=DEFAULT_DLL)
     st.add_argument("--out", type=Path, default=None)
     st.add_argument("--unload", action="store_true")
+    st.add_argument("--profile", choices=sorted(PROFILES), default="phase_b")
     st.set_defaults(func=cmd_stop)
     q = sub.add_parser("status", help="show mapping status and live patched probes")
     q.add_argument("--pid", type=int, required=True)
     q.add_argument("--exe", type=Path, default=None)
+    q.add_argument("--profile", choices=sorted(PROFILES), default="phase_b")
     q.set_defaults(func=cmd_status)
     u = sub.add_parser("unload", help="unload an inert tracer DLL after stop")
     u.add_argument("--pid", type=int, required=True)
@@ -688,7 +767,7 @@ def main(argv=None):
     a = parse(argv)
     try:
         return a.func(a)
-    except (OSError, ValueError, C.WinError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

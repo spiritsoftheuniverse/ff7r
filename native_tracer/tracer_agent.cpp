@@ -32,6 +32,21 @@
 
 #define KIND_FUNC 0
 #define KIND_CALL 1
+#define KIND_JMP 2
+#define PF_START_INVOCATION 1u
+#define PF_PRE_INIT 2u
+#define PF_POST_INIT 4u
+#define PF_SNAPSHOT 8u
+#define PF_ARG_VECS 16u
+#define PF_TRIGGER 32u
+#define PF_SNAP_FROM_RCX 64u
+#define PF_SET_STRUCT_PTR 128u
+#define MAX_PRE_TRIGGER 4096u
+#define MAX_SNAP 64u
+#define MAX_ARG_SLOTS 3u
+#define CLOCK_MAGIC 0x434C4B31u
+#define CLOCK_VERSION 1u
+#define CLOCK_FILE_SIZE 64u
 
 extern "C" {
 extern uint64_t g_tracer_continuations[MAX_PROBES];
@@ -48,6 +63,8 @@ struct ProbeCfg {
     uint32_t expected_len;
     uint32_t target_rva;
     uint32_t flags;
+    uint32_t snap_off;
+    uint32_t snap_len;
     uint8_t expected[16];
 };
 
@@ -75,7 +92,16 @@ struct TraceEvent {
     uint32_t probe_id;
     uint32_t tid;
     uint32_t seq;
-    uint32_t reserved;
+    uint32_t flags;
+    uint32_t inv_id;
+    uint32_t snap_len;
+    uint32_t snap_off;
+    uint32_t arg_count;
+    uint32_t arg_len[MAX_ARG_SLOTS];
+    uint64_t struct_ptr;
+    uint64_t arg_ptr[MAX_ARG_SLOTS];
+    uint8_t snap[MAX_SNAP];
+    uint8_t arg_data[MAX_ARG_SLOTS * 16];
 };
 
 /* Must match native_tracer/tracer_entry.s exactly. */
@@ -91,6 +117,9 @@ struct ThreadCounts {
     uint32_t used;
     uint64_t total;
     uint64_t per_probe[MAX_PROBES];
+    uint32_t inv_id;
+    uint32_t has_state;
+    uint64_t struct_ptr;
 };
 
 static ProbeCfg g_probes[MAX_PROBES];
@@ -104,6 +133,17 @@ static uint32_t g_count = 0;
 static uint32_t g_dropped = 0;
 static uint32_t g_attempted = 0;
 static uint64_t g_probe_total[MAX_PROBES];
+static uint32_t g_pre_trigger = 0;
+static int g_has_trigger_probe = 0;
+static TraceEvent* g_pre_events = 0;
+static uint32_t g_pre_capacity = 0;
+static uint32_t g_pre_count = 0;
+static uint32_t g_pre_head = 0;
+static uint32_t g_pre_dropped = 0;
+static uint32_t g_triggered = 0;
+static uint32_t g_trigger_seq = 0;
+static uint32_t g_trigger_probe = 0;
+static uint64_t g_trigger_qpc = 0;
 static ThreadCounts g_threads[MAX_THREADS];
 static uint32_t g_thread_count = 0;
 static uint64_t g_thread_overflow = 0;
@@ -117,8 +157,16 @@ static uint64_t g_start_qpc = 0, g_end_qpc = 0;
 static uint64_t g_start_ft = 0, g_end_ft = 0;
 static uint64_t g_qpc_freq = 0;
 static wchar_t g_out_path[520];
+static wchar_t g_clock_path[520];
 static char g_sha256[80];
+static char g_profile[64];
 static wchar_t g_cfg_path[CTL_CONFIG_CHARS];
+static HANDLE g_clock_file = 0;
+static HANDLE g_clock_handle = 0;
+static uint8_t* g_clock_view = 0;
+static HANDLE g_clock_thread = 0;
+static volatile uint32_t g_clock_stop = 0;
+static volatile uint64_t g_clock_seq = 0;
 static char g_cfg_text[65536];
 static HANDLE g_ctl_handle = 0;
 static uint8_t* g_ctl_view = 0;
@@ -243,10 +291,136 @@ static ThreadCounts* thread_slot(uint32_t tid) {
         ThreadCounts* t = &g_threads[g_thread_count++];
         t->tid = tid; t->used = 1; t->total = 0;
         for (uint32_t p = 0; p < MAX_PROBES; p++) t->per_probe[p] = 0;
+        t->inv_id = 0; t->has_state = 0; t->struct_ptr = 0;
         return t;
     }
     g_thread_overflow++;
     return 0;
+}
+
+/* Safe bounded memory read: validates committed/readable pages first. */
+static int range_readable(uint64_t addr, uint32_t len) {
+    if (len == 0) return 0;
+    if (addr < 0x10000ULL || addr > 0x7fffffffffffULL) return 0;
+    uint64_t end = addr + (uint64_t)len;
+    if (end < addr) return 0;
+    uint64_t cur = addr;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)(uintptr_t)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        DWORD p = mbi.Protect;
+        if (p & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+        if (!(p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            return 0;
+        uint64_t region_end = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+        if (region_end <= cur) return 0;
+        cur = region_end < end ? region_end : end;
+    }
+    return 1;
+}
+static int safe_read_bytes(uint64_t addr, void* dst, uint32_t len) {
+    if (!range_readable(addr, len)) return 0;
+    const uint8_t* src = (const uint8_t*)(uintptr_t)addr;
+    uint8_t* out = (uint8_t*)dst;
+    for (uint32_t i = 0; i < len; i++) out[i] = src[i];
+    return 1;
+}
+
+/* Shared high-resolution clock file (seqlock, 64 bytes) read by UnrealProbe. */
+static void clock_tick(void) {
+    if (!g_clock_view) return;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    uint64_t ft = 0;
+    now_filetime(&ft);
+    uint64_t seq = (g_clock_seq + 2ULL) & ~1ULL;
+    g_clock_seq = seq;
+    volatile uint64_t* hdr = (volatile uint64_t*)g_clock_view;
+    hdr[0] = seq - 1ULL; /* odd: update in progress */
+    MemoryBarrier();
+    hdr[1] = (uint64_t)q.QuadPart;
+    hdr[2] = ft;
+    hdr[3] = g_qpc_freq;
+    *(volatile uint32_t*)(g_clock_view + 32) = CLOCK_MAGIC;
+    *(volatile uint32_t*)(g_clock_view + 36) = CLOCK_VERSION;
+    *(volatile uint64_t*)(g_clock_view + 40) = (uint64_t)GetCurrentProcessId();
+    *(volatile uint64_t*)(g_clock_view + 48) = g_start_qpc;
+    MemoryBarrier();
+    hdr[0] = seq; /* even: stable */
+}
+static DWORD WINAPI clock_thread_proc(LPVOID param) {
+    (void)param;
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    typedef UINT (WINAPI *PTime)(UINT);
+    PTime begin = 0, end = 0;
+    if (winmm) {
+        begin = (PTime)(void*)GetProcAddress(winmm, "timeBeginPeriod");
+        end = (PTime)(void*)GetProcAddress(winmm, "timeEndPeriod");
+        if (begin) begin(1);
+    }
+    while (!g_clock_stop) {
+        clock_tick();
+        Sleep(1);
+    }
+    clock_tick();
+    if (end) end(1);
+    if (winmm) FreeLibrary(winmm);
+    return 0;
+}
+static int start_clock(void) {
+    if (!g_clock_path[0]) return 1;
+    g_clock_file = CreateFileW(g_clock_path, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (g_clock_file == INVALID_HANDLE_VALUE) { g_clock_file = 0; return 0; }
+    uint8_t zeros[CLOCK_FILE_SIZE];
+    for (uint32_t i = 0; i < CLOCK_FILE_SIZE; i++) zeros[i] = 0;
+    DWORD wrote = 0;
+    if (!WriteFile(g_clock_file, zeros, CLOCK_FILE_SIZE, &wrote, 0) || wrote != CLOCK_FILE_SIZE) return 0;
+    g_clock_handle = CreateFileMappingW(g_clock_file, 0, PAGE_READWRITE, 0, CLOCK_FILE_SIZE, 0);
+    if (!g_clock_handle) return 0;
+    g_clock_view = (uint8_t*)MapViewOfFile(g_clock_handle, FILE_MAP_ALL_ACCESS, 0, 0, CLOCK_FILE_SIZE);
+    if (!g_clock_view) return 0;
+    g_clock_stop = 0;
+    g_clock_seq = 0;
+    clock_tick();
+    g_clock_thread = CreateThread(0, 0, clock_thread_proc, 0, 0, 0);
+    if (!g_clock_thread) return 0;
+    return 1;
+}
+static void stop_clock(void) {
+    if (g_clock_thread) {
+        InterlockedExchange((volatile LONG*)&g_clock_stop, 1);
+        WaitForSingleObject(g_clock_thread, 2000);
+        CloseHandle(g_clock_thread);
+        g_clock_thread = 0;
+    }
+    if (g_clock_view) { UnmapViewOfFile(g_clock_view); g_clock_view = 0; }
+    if (g_clock_handle) { CloseHandle(g_clock_handle); g_clock_handle = 0; }
+    if (g_clock_file) { CloseHandle(g_clock_file); g_clock_file = 0; }
+}
+
+static uint32_t emit_event_locked(const TraceEvent* src) {
+    if (g_count >= g_capacity) { g_dropped++; return 0; }
+    TraceEvent* dst = &g_events[g_count];
+    *dst = *src;
+    dst->seq = g_count + 1;
+    g_count++;
+    return dst->seq;
+}
+static void store_pre_locked(const TraceEvent* src) {
+    if (!g_pre_events || !g_pre_capacity) { g_pre_dropped++; return; }
+    if (g_pre_count < g_pre_capacity) {
+        g_pre_events[g_pre_head] = *src;
+        g_pre_head = (g_pre_head + 1) % g_pre_capacity;
+        g_pre_count++;
+    } else {
+        g_pre_events[g_pre_head] = *src;
+        g_pre_head = (g_pre_head + 1) % g_pre_capacity;
+        g_pre_dropped++;
+    }
 }
 
 extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
@@ -256,31 +430,112 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     uint32_t tid = (uint32_t)GetCurrentThreadId();
     SavedFrame* f = (SavedFrame*)frame_ptr;
     uint64_t orig_rsp = (uint64_t)frame_ptr + 0xE8;
-    /* orig_rsp is the live stack pointer immediately above the probe frame on
-       the current thread, so the top slot is always mapped stack memory. */
     uint64_t stack_top = *(volatile uint64_t*)orig_rsp;
     EnterCriticalSection(&g_cs);
     g_attempted++;
     g_probe_total[id]++;
     ThreadCounts* t = thread_slot(tid);
     if (t) { t->total++; t->per_probe[id]++; }
-    if (g_count < g_capacity) {
-        TraceEvent* e = &g_events[g_count];
-        e->qpc = (uint64_t)qpc.QuadPart;
-        e->rsp = orig_rsp;
-        e->stack_top = stack_top;
-        e->rcx = f->rcx; e->rdx = f->rdx; e->r8 = f->r8; e->r9 = f->r9;
-        e->rax = f->rax; e->rbx = f->rbx; e->rsi = f->rsi; e->rdi = f->rdi;
-        e->rbp = f->rbp; e->r10 = f->r10; e->r11 = f->r11; e->r12 = f->r12;
-        e->r13 = f->r13; e->r14 = f->r14; e->r15 = f->r15; e->rflags = f->rflags;
-        for (int i = 0; i < 6; i++) e->xmm[i] = *(uint32_t*)((uint8_t*)frame_ptr + i * 16);
-        e->probe_id = id;
-        e->tid = tid;
-        e->seq = g_count + 1;
-        e->reserved = 0;
-        g_count++;
+
+    ProbeCfg* pc = &g_probes[id];
+    uint32_t flags = pc->flags;
+    TraceEvent ev;
+    ev.qpc = (uint64_t)qpc.QuadPart;
+    ev.rsp = orig_rsp;
+    ev.stack_top = stack_top;
+    ev.rcx = f->rcx; ev.rdx = f->rdx; ev.r8 = f->r8; ev.r9 = f->r9;
+    ev.rax = f->rax; ev.rbx = f->rbx; ev.rsi = f->rsi; ev.rdi = f->rdi;
+    ev.rbp = f->rbp; ev.r10 = f->r10; ev.r11 = f->r11; ev.r12 = f->r12;
+    ev.r13 = f->r13; ev.r14 = f->r14; ev.r15 = f->r15; ev.rflags = f->rflags;
+    for (int i = 0; i < 6; i++) ev.xmm[i] = *(uint32_t*)((uint8_t*)frame_ptr + i * 16);
+    ev.probe_id = id;
+    ev.tid = tid;
+    ev.seq = 0;
+    ev.flags = flags;
+    ev.inv_id = 0;
+    ev.snap_len = 0;
+    ev.snap_off = pc->snap_off;
+    ev.arg_count = 0;
+    ev.struct_ptr = 0;
+    for (uint32_t i = 0; i < MAX_SNAP; i++) ev.snap[i] = 0;
+    for (uint32_t i = 0; i < MAX_ARG_SLOTS; i++) {
+        ev.arg_len[i] = 0; ev.arg_ptr[i] = 0;
+        for (uint32_t b = 0; b < 16; b++) ev.arg_data[i * 16 + b] = 0;
+    }
+
+    uint64_t state_ptr = 0;
+    uint32_t inv_id = 0;
+    if (flags & PF_START_INVOCATION) {
+        if (t) { t->inv_id++; t->struct_ptr = f->rcx; t->has_state = 1; inv_id = t->inv_id; state_ptr = f->rcx; }
+    } else if (flags & PF_SET_STRUCT_PTR) {
+        if (t) {
+            t->struct_ptr = f->rcx; t->has_state = 1;
+            if (t->inv_id == 0) t->inv_id = 1;
+            inv_id = t->inv_id; state_ptr = f->rcx;
+        } else state_ptr = f->rcx;
+    } else if (flags & PF_PRE_INIT) {
+        if (t) {
+            if (!t->has_state) { t->has_state = 1; if (t->inv_id == 0) t->inv_id = 1; }
+            t->struct_ptr = f->rcx;
+            inv_id = t->inv_id; state_ptr = f->rcx;
+        }
+    } else if (flags & PF_POST_INIT) {
+        if (t) { inv_id = t->inv_id; state_ptr = t->has_state ? t->struct_ptr : 0; }
     } else {
-        g_dropped++;
+        if (t) { inv_id = t->inv_id; state_ptr = t->has_state ? t->struct_ptr : f->rcx; }
+        else state_ptr = f->rcx;
+    }
+    if (flags & PF_SNAP_FROM_RCX) {
+        /* Explicit base for input-handler/core-call probes; leaves thread
+           camera-state ownership untouched. */
+        state_ptr = f->rcx;
+    }
+    ev.inv_id = inv_id;
+    ev.struct_ptr = state_ptr;
+
+    if (flags & PF_SNAPSHOT) {
+        uint32_t n = pc->snap_len;
+        if (n > MAX_SNAP) n = MAX_SNAP;
+        if (n && state_ptr && state_ptr + pc->snap_off >= state_ptr &&
+            safe_read_bytes(state_ptr + pc->snap_off, ev.snap, n)) {
+            ev.snap_len = n;
+        }
+    }
+    if (flags & PF_ARG_VECS) {
+        uint64_t ptrs[MAX_ARG_SLOTS];
+        ptrs[0] = f->rdx; ptrs[1] = f->r8; ptrs[2] = f->r9;
+        ev.arg_count = MAX_ARG_SLOTS;
+        for (uint32_t i = 0; i < MAX_ARG_SLOTS; i++) {
+            ev.arg_ptr[i] = ptrs[i];
+            if (ptrs[i] && safe_read_bytes(ptrs[i], &ev.arg_data[i * 16], 16))
+                ev.arg_len[i] = 16;
+        }
+    }
+
+    if (g_has_trigger_probe) {
+        if (!g_triggered) {
+            if (flags & PF_TRIGGER) {
+                g_triggered = 1;
+                g_trigger_probe = id;
+                g_trigger_qpc = ev.qpc;
+                /* Flush the retained pre-trigger window chronologically. */
+                if (g_pre_events && g_pre_capacity && g_pre_count) {
+                    uint32_t start_idx = (g_pre_head + g_pre_capacity - g_pre_count) % g_pre_capacity;
+                    for (uint32_t k = 0; k < g_pre_count; k++) {
+                        uint32_t idx = (start_idx + k) % g_pre_capacity;
+                        emit_event_locked(&g_pre_events[idx]);
+                    }
+                }
+                uint32_t seq = emit_event_locked(&ev);
+                g_trigger_seq = seq;
+            } else {
+                store_pre_locked(&ev);
+            }
+        } else {
+            emit_event_locked(&ev);
+        }
+    } else {
+        emit_event_locked(&ev);
     }
     LeaveCriticalSection(&g_cs);
 }
@@ -313,6 +568,13 @@ static void ln_hex(Line* l, uint64_t v) {
     while (v && n < 17) { tmp[n++] = hx[v & 15]; v >>= 4; }
     ln_str(l, "0x");
     while (n > 0) ln_char(l, tmp[--n]);
+}
+static void ln_hex_bytes(Line* l, const uint8_t* b, uint32_t n) {
+    static const char hx[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < n; i++) {
+        ln_char(l, hx[(b[i] >> 4) & 15]);
+        ln_char(l, hx[b[i] & 15]);
+    }
 }
 static void ln_qstr(Line* l, const char* s) {
     ln_char(l, '"');
@@ -362,6 +624,7 @@ static int load_config(void) {
     g_cfg_text[got] = 0;
 
     g_probe_count = 0; g_capacity = 32768; g_out_path[0] = 0; g_sha256[0] = 0;
+    g_profile[0] = 0; g_clock_path[0] = 0; g_pre_trigger = 0; g_has_trigger_probe = 0;
     char* p = g_cfg_text;
     while (*p) {
         char* line = p;
@@ -374,6 +637,11 @@ static int load_config(void) {
             if (w <= 0) zcopy(g_sha256, "", sizeof(g_sha256));
         } else if (zstartswith(line, "sha256=")) {
             zcopy(g_sha256, line + 7, sizeof(g_sha256));
+        } else if (zstartswith(line, "profile=")) {
+            zcopy(g_profile, line + 8, sizeof(g_profile));
+        } else if (zstartswith(line, "clock_path=")) {
+            int w = MultiByteToWideChar(CP_UTF8, 0, line + 11, -1, g_clock_path, 519);
+            if (w <= 0) g_clock_path[0] = 0;
         } else if (zstartswith(line, "capacity=")) {
             uint32_t cap = 0;
             if (parse_dec_u32(line + 9, &cap)) {
@@ -381,24 +649,31 @@ static int load_config(void) {
                 if (cap > MAX_EVENTS) cap = MAX_EVENTS;
                 g_capacity = cap;
             }
+        } else if (zstartswith(line, "pre_trigger=")) {
+            uint32_t pre = 0;
+            if (parse_dec_u32(line + 12, &pre)) {
+                if (pre > MAX_PRE_TRIGGER) pre = MAX_PRE_TRIGGER;
+                g_pre_trigger = pre;
+            }
         } else if (zstartswith(line, "probe=")) {
             if (g_probe_count >= MAX_PROBES) return 0;
             ProbeCfg* pc = &g_probes[g_probe_count];
             for (uint32_t z = 0; z < sizeof(ProbeCfg); z++) ((uint8_t*)pc)[z] = 0;
             char* s = line + 6;
-            char* f[6]; int nf = 0;
+            char* f[9]; int nf = 0;
             f[nf++] = s;
-            while (*s && nf < 6) { if (*s == '|') { *s = 0; f[nf++] = s + 1; } s++; }
-            if (nf != 6) return 0;
+            while (*s && nf < 9) { if (*s == '|') { *s = 0; f[nf++] = s + 1; } s++; }
+            if (nf != 6 && nf != 9) return 0;
             zcopy(pc->name, f[0], sizeof(pc->name));
             if (zcmp(f[1], "func") == 0) pc->kind = KIND_FUNC;
             else if (zcmp(f[1], "call") == 0) pc->kind = KIND_CALL;
+            else if (zcmp(f[1], "jmp") == 0) pc->kind = KIND_JMP;
             else return 0;
             if (!parse_hex_u32(f[2], &pc->rva)) return 0;
             if (!parse_dec_u32(f[3], &pc->steal_len)) return 0;
             if (!parse_hex_u32(f[4], &pc->target_rva)) return 0;
             if (pc->steal_len < 5 || pc->steal_len > 16) return 0;
-            if (pc->kind == KIND_CALL && pc->steal_len != 5) return 0;
+            if ((pc->kind == KIND_CALL || pc->kind == KIND_JMP) && pc->steal_len != 5) return 0;
             const char* hex = f[5];
             uint32_t hn = zlen(hex);
             if (hn != pc->steal_len * 2) return 0;
@@ -406,6 +681,13 @@ static int load_config(void) {
                 int hi = hexval(hex[b*2]), lo = hexval(hex[b*2+1]);
                 if (hi < 0 || lo < 0) return 0;
                 pc->expected[b] = (uint8_t)((hi << 4) | lo);
+            }
+            if (nf == 9) {
+                if (!parse_dec_u32(f[6], &pc->flags)) return 0;
+                if (!parse_dec_u32(f[7], &pc->snap_off)) return 0;
+                if (!parse_dec_u32(f[8], &pc->snap_len)) return 0;
+                if (pc->snap_len > MAX_SNAP) pc->snap_len = MAX_SNAP;
+                if (pc->flags & PF_TRIGGER) g_has_trigger_probe = 1;
             }
             pc->expected_len = pc->steal_len;
             g_probe_count++;
@@ -486,7 +768,7 @@ static int install_hooks(void) {
         for (uint32_t b = 0; b < pc->steal_len; b++) {
             if (site[b] != pc->expected[b]) return 0;
         }
-        if (pc->kind == KIND_CALL) {
+        if (pc->kind == KIND_CALL || pc->kind == KIND_JMP) {
             int32_t rel = 0;
             for (int b = 0; b < 4; b++) rel |= ((int32_t)site[1+b]) << (8*b);
             uint64_t target = (uint64_t)(site + 5) + (int64_t)rel;
@@ -519,13 +801,18 @@ static int install_hooks(void) {
             *(uint32_t*)(cont + pc->steal_len + 2) = 0;
             *(uint64_t*)(cont + pc->steal_len + 6) = site_va + pc->steal_len;
             cur = cont + pc->steal_len + 14;
-        } else {
+        } else if (pc->kind == KIND_CALL) {
             /* push qword [rip+6] -> ret_va; jmp qword [rip+8] -> target */
             cont[0] = 0xFF; cont[1] = 0x35; *(uint32_t*)(cont + 2) = 6;
             cont[6] = 0xFF; cont[7] = 0x25; *(uint32_t*)(cont + 8) = 8;
             *(uint64_t*)(cont + 12) = site_va + 5;
             *(uint64_t*)(cont + 20) = (uint64_t)(base + pc->target_rva);
             cur = cont + 28;
+        } else {
+            /* kind jmp: jmp qword [rip+0] -> absolute target */
+            cont[0] = 0xFF; cont[1] = 0x25; *(uint32_t*)(cont + 2) = 0;
+            *(uint64_t*)(cont + 6) = (uint64_t)(base + pc->target_rva);
+            cur = cont + 14;
         }
         g_cont[i] = (uint64_t)(uintptr_t)cont;
         g_tracer_continuations[i] = g_cont[i];
@@ -571,14 +858,27 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
     if (g_events) { VirtualFree(g_events, 0, MEM_RELEASE); g_events = 0; }
     g_count = 0; g_dropped = 0; g_attempted = 0; g_thread_count = 0; g_thread_overflow = 0;
     for (uint32_t i = 0; i < MAX_PROBES; i++) { g_probe_total[i] = 0; g_patched[i] = 0; }
+    g_pre_capacity = 0; g_pre_count = 0; g_pre_head = 0; g_pre_dropped = 0;
+    g_triggered = 0; g_trigger_seq = 0; g_trigger_probe = 0; g_trigger_qpc = 0;
+    if (g_pre_events) { VirtualFree(g_pre_events, 0, MEM_RELEASE); g_pre_events = 0; }
     size_t bytes = (size_t)g_capacity * sizeof(TraceEvent);
     g_events = (TraceEvent*)VirtualAlloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!g_events) { set_error("event buffer allocation failed"); return 3; }
+    if (g_has_trigger_probe && g_pre_trigger > 0) {
+        uint32_t pre_cap = g_pre_trigger;
+        if (pre_cap > g_capacity / 2) pre_cap = g_capacity / 2;
+        if (pre_cap < 1) pre_cap = 1;
+        g_pre_events = (TraceEvent*)VirtualAlloc(0, (size_t)pre_cap * sizeof(TraceEvent),
+                                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!g_pre_events) { set_error("pre-trigger buffer allocation failed"); return 3; }
+        g_pre_capacity = pre_cap;
+    }
     if (!install_hooks()) { set_error("hook validation or installation failed"); return 4; }
     LARGE_INTEGER q, pf;
     QueryPerformanceCounter(&q); QueryPerformanceFrequency(&pf);
     g_start_qpc = (uint64_t)q.QuadPart; g_qpc_freq = (uint64_t)pf.QuadPart;
     now_filetime(&g_start_ft);
+    if (!start_clock()) { restore_all(); stop_clock(); set_error("shared clock file start failed"); return 5; }
     InterlockedExchange((volatile LONG*)&g_active, 1);
     set_error("");
     set_status(STATUS_RUNNING);
@@ -599,10 +899,13 @@ static int write_output(void) {
     ln_key_u64(&l, "pid", (uint64_t)GetCurrentProcessId());
     ln_key_hex(&l, "module_base", (uint64_t)(uintptr_t)GetModuleHandleW(NULL));
     ln_key_str(&l, "exe_sha256", g_sha256);
+    ln_key_str(&l, "profile", g_profile);
     ln_key_u64(&l, "qpc_freq", g_qpc_freq);
     ln_key_u64(&l, "start_qpc", g_start_qpc);
     ln_key_u64(&l, "start_utc_ft", g_start_ft);
     ln_key_u64(&l, "capacity", g_capacity);
+    ln_key_u64(&l, "pre_trigger_capacity", g_pre_capacity);
+    ln_key_u64(&l, "trigger_mode", g_has_trigger_probe ? 1 : 0);
     ln_key_u64(&l, "probe_count", g_probe_count);
     ln_char(&l, ','); ln_qstr(&l, "probes"); ln_str(&l, ":[");
     for (uint32_t i = 0; i < g_probe_count; i++) {
@@ -611,8 +914,12 @@ static int write_output(void) {
         ln_qstr(&l, "id"); ln_char(&l, ':'); ln_u64(&l, i);
         ln_key_str(&l, "name", g_probes[i].name);
         ln_key_hex(&l, "rva", g_probes[i].rva);
-        ln_key_str(&l, "kind", g_probes[i].kind == KIND_CALL ? "call" : "func");
+        ln_key_str(&l, "kind", g_probes[i].kind == KIND_CALL ? "call" :
+                   (g_probes[i].kind == KIND_JMP ? "jmp" : "func"));
         ln_key_u64(&l, "steal_len", g_probes[i].steal_len);
+        ln_key_u64(&l, "flags", g_probes[i].flags);
+        ln_key_hex(&l, "snap_off", g_probes[i].snap_off);
+        ln_key_u64(&l, "snap_len", g_probes[i].snap_len);
         ln_char(&l, '}');
     }
     ln_str(&l, "]}");
@@ -644,6 +951,30 @@ static int write_output(void) {
             ln_char(&l, ','); ln_qstr(&l, key); ln_char(&l, ':');
             ln_char(&l, '"'); ln_hex(&l, e->xmm[x]); ln_char(&l, '"');
         }
+        if (e->inv_id || e->struct_ptr) {
+            ln_key_u64(&l, "invocation", e->inv_id);
+            ln_key_hex(&l, "struct_ptr", e->struct_ptr);
+        }
+        if (e->snap_len) {
+            ln_key_hex(&l, "snap_off", e->snap_off);
+            ln_key_u64(&l, "snap_len", e->snap_len);
+            ln_char(&l, ','); ln_qstr(&l, "snapshot"); ln_char(&l, ':');
+            ln_char(&l, '"'); ln_hex_bytes(&l, e->snap, e->snap_len); ln_char(&l, '"');
+        }
+        if (e->arg_count >= 3) {
+            const char* names[3] = {"arg_rdx", "arg_r8", "arg_r9"};
+            for (int a = 0; a < 3; a++) {
+                ln_key_hex(&l, names[a], e->arg_ptr[a]);
+                if (e->arg_len[a]) {
+                    char key[24]; uint32_t k = 0;
+                    const char* base = names[a];
+                    while (base[k] && k < 20) { key[k] = base[k]; k++; }
+                    key[k++] = '_'; key[k++] = 'h'; key[k++] = 'e'; key[k++] = 'x'; key[k] = 0;
+                    ln_char(&l, ','); ln_qstr(&l, key); ln_char(&l, ':');
+                    ln_char(&l, '"'); ln_hex_bytes(&l, &e->arg_data[a * 16], e->arg_len[a]); ln_char(&l, '"');
+                }
+            }
+        }
         ln_char(&l, '}');
         ok = ok && write_line(h, &l);
     }
@@ -672,6 +1003,13 @@ static int write_output(void) {
     ln_key_u64(&l, "events_written", g_count);
     ln_key_u64(&l, "events_dropped_capacity", g_dropped);
     ln_key_u64(&l, "attempted", g_attempted);
+    ln_key_u64(&l, "triggered", g_triggered);
+    ln_key_u64(&l, "trigger_qpc", g_trigger_qpc);
+    ln_key_u64(&l, "trigger_seq", g_trigger_seq);
+    ln_key_u64(&l, "trigger_probe", g_trigger_probe);
+    ln_key_u64(&l, "pre_trigger_capacity", g_pre_capacity);
+    ln_key_u64(&l, "pre_trigger_events_kept", g_pre_count);
+    ln_key_u64(&l, "pre_trigger_dropped", g_pre_dropped);
     ln_key_u64(&l, "thread_count", g_thread_count);
     ln_key_u64(&l, "thread_overflow", g_thread_overflow);
     ln_key_u64(&l, "end_qpc", g_end_qpc);
@@ -691,7 +1029,9 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStopAndWrite(void* unu
     QueryPerformanceCounter(&q);
     g_end_qpc = (uint64_t)q.QuadPart;
     now_filetime(&g_end_ft);
+    stop_clock();
     if (!write_output()) { set_error("output write failed"); return 2; }
+    if (g_pre_events) { VirtualFree(g_pre_events, 0, MEM_RELEASE); g_pre_events = 0; g_pre_capacity = 0; }
     set_error("");
     set_status(STATUS_STOPPED);
     return 0;
@@ -709,6 +1049,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         DisableThreadLibraryCalls(hinst);
         open_control();
     } else if (reason == DLL_PROCESS_DETACH) {
+        stop_clock();
         if (g_ctl_view) { UnmapViewOfFile(g_ctl_view); g_ctl_view = 0; }
         if (g_ctl_handle) { CloseHandle(g_ctl_handle); g_ctl_handle = 0; }
     }

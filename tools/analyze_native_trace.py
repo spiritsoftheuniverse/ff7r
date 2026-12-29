@@ -37,6 +37,26 @@ def bits_to_float(bits):
     return round(value, 7)
 
 
+def decode_transition_snapshot(hex_bytes, snap_off):
+    """Decode the known Phase B transition structure offsets from a snapshot."""
+    off = parse_hex(snap_off) if isinstance(snap_off, str) else snap_off
+    if not isinstance(hex_bytes, str) or off != 0x90:
+        return None
+    try:
+        raw = bytes.fromhex(hex_bytes)
+    except ValueError:
+        return None
+    if len(raw) < 0x20:
+        return None
+    vals = {"flag_90": raw[0]}
+    for i, off in enumerate((0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8)):
+        vals[f"f_{off:02x}"] = struct.unpack_from("<f", raw, off - 0x90)[0]
+    vals["flag_ac"] = raw[0x1c]
+    vals["flag_ad"] = raw[0x1d]
+    vals["flag_ae"] = raw[0x1e]
+    return vals
+
+
 def parse_hex(v):
     if isinstance(v, int):
         return v
@@ -84,6 +104,34 @@ def summarize_trace(trace, marker_times=()):
     header, footer, events, summaries = (trace["header"], trace["footer"],
                                          trace["events"], trace["summaries"])
     probe_meta = {p["id"]: p for p in header.get("probes", [])}
+    start_unix = ft_to_unix(header["start_utc_ft"])
+    start_qpc = header["start_qpc"]
+    qpc_freq = header["qpc_freq"]
+
+    def marker_time(mark):
+        nc = mark.get("native_clock")
+        if isinstance(nc, dict) and isinstance(nc.get("qpc"), (int, float)):
+            return start_unix + (nc["qpc"] - start_qpc) / qpc_freq, "native_clock_qpc"
+        return mark.get("unix_s"), "unix_s_fallback"
+
+    transition_events = []
+    invocations = {}
+    for e in events:
+        if "snapshot" not in e:
+            continue
+        snap = decode_transition_snapshot(e.get("snapshot"), e.get("snap_off"))
+        if snap is None:
+            continue
+        key = (e.get("tid"), e.get("invocation"))
+        item = {"seq": e.get("seq"), "probe": e.get("probe"), "name": e.get("name"),
+                "tid": e.get("tid"), "invocation": e.get("invocation"),
+                "struct_ptr": e.get("struct_ptr"), "qpc": e.get("qpc"),
+                "unix": e.get("unix"), **snap}
+        transition_events.append(item)
+        slot = invocations.setdefault(key, {"tid": e.get("tid"),
+                                            "invocation": e.get("invocation"),
+                                            "struct_ptr": e.get("struct_ptr"), "events": []})
+        slot["events"].append(item)
     probes = {}
     by_probe = defaultdict(list)
     for e in events:
@@ -121,13 +169,24 @@ def summarize_trace(trace, marker_times=()):
         in_window = 0
         windows = []
         for mark in marker_times:
-            lo, hi = mark["unix_s"] - 0.25, mark["unix_s"] + 1.25
+            mtime, source = marker_time(mark)
+            if mtime is None:
+                continue
+            # Native clock markers get a tight high-resolution window; coarse
+            # fallback markers retain the original conservative window.
+            if source == "native_clock_qpc":
+                lo, hi = mtime - 0.25, mtime + 2.0
+            else:
+                lo, hi = mtime - 0.25, mtime + 1.25
             hit = [e for e in group if lo <= e["unix"] <= hi]
             if hit:
                 in_window += len(hit)
                 windows.append({"label": mark.get("label"), "index": mark.get("index"),
-                                "unix_s": mark["unix_s"], "count": len(hit),
-                                "first_seq": hit[0]["seq"], "last_seq": hit[-1]["seq"]})
+                                "unix_s": mark.get("unix_s"), "marker_unix": mtime,
+                                "clock_source": source, "count": len(hit),
+                                "first_seq": hit[0]["seq"], "last_seq": hit[-1]["seq"],
+                                "first_delta_ms": round((hit[0]["unix"] - mtime) * 1000.0, 3),
+                                "last_delta_ms": round((hit[-1]["unix"] - mtime) * 1000.0, 3)})
         summary = next((s for s in summaries if s.get("probe") == pid), None)
         probes[meta["name"]] = {
             "id": pid, "rva": meta.get("rva"), "kind": meta.get("kind"),
@@ -140,12 +199,131 @@ def summarize_trace(trace, marker_times=()):
             "marker_window_events": in_window,
             "marker_windows": windows,
         }
+    triggered = bool(footer.get("triggered"))
+    trigger_qpc = footer.get("trigger_qpc") or 0
+    trigger_seq = footer.get("trigger_seq") or 0
+    input_events = []
+    for e in events:
+        name = e.get("name", "")
+        if not name.startswith("set_leader_"):
+            continue
+        rcx = parse_hex(e.get("rcx")) or 0
+        rdx = parse_hex(e.get("rdx")) or 0
+        r8 = parse_hex(e.get("r8")) or 0
+        r9 = parse_hex(e.get("r9")) or 0
+        item = {"seq": e.get("seq"), "probe": e.get("probe"), "name": name,
+                "tid": e.get("tid"), "invocation": e.get("invocation"),
+                "qpc": e.get("qpc"), "unix": e.get("unix"),
+                "delta_ms": round((e.get("qpc", 0) - trigger_qpc) * 1000.0 / qpc_freq, 4)
+                if triggered and trigger_qpc else None,
+                "rcx": e.get("rcx"), "rdx": e.get("rdx"),
+                "r8": e.get("r8"), "r9": e.get("r9")}
+        if name in ("set_leader_wrapper_call_native", "set_leader_native_entry"):
+            item["requested_leader"] = rcx & 0xFF
+            item["bIsInputTrigered"] = bool(rdx & 0xFF)
+            item["bForce"] = bool(r8 & 0xFF)
+        elif name == "set_leader_core_call":
+            item["party_singleton"] = e.get("rcx")
+            item["requested_actor"] = e.get("rdx")
+            item["bIsInputTrigered"] = bool(r8 & 0xFF)
+            item["bForce"] = bool(r9 & 0xFF)
+            snap = decode_transition_snapshot(e.get("snapshot"), e.get("snap_off"))
+            # Here snapshot offset is 0x150 (not the transition 0x90 layout).
+            off = parse_hex(e.get("snap_off")) if isinstance(e.get("snap_off"), str) else e.get("snap_off")
+            if off == 0x150 and isinstance(e.get("snapshot"), str):
+                try:
+                    raw = bytes.fromhex(e["snapshot"])
+                    if raw:
+                        item["original_leader"] = raw[0]
+                        item["party_150_hex"] = e["snapshot"]
+                except ValueError:
+                    pass
+        elif name == "set_leader_ufunction_entry":
+            item["ufunction_context"] = e.get("rcx")
+            item["fframe_ptr"] = e.get("rdx")
+            item["result_ptr"] = e.get("r8")
+        input_events.append(item)
+
+    leader_sequences = {}
+    for item in input_events:
+        key = (item.get("tid"), item.get("invocation"))
+        seq = leader_sequences.setdefault(key, {"tid": item.get("tid"),
+                                                "invocation": item.get("invocation"),
+                                                "events": []})
+        seq["events"].append(item)
+    for seq in leader_sequences.values():
+        seq["events"].sort(key=lambda x: x.get("qpc") or 0)
+        by_name = defaultdict(list)
+        for ev in seq["events"]:
+            by_name[ev["name"]].append(ev)
+        native = (by_name.get("set_leader_native_entry") or by_name.get("set_leader_wrapper_call_native") or [None])[0]
+        if native:
+            seq["requested_leader"] = native.get("requested_leader")
+            seq["bIsInputTrigered"] = native.get("bIsInputTrigered")
+            seq["bForce"] = native.get("bForce")
+            seq["dispatch_qpc"] = native.get("qpc")
+            seq["dispatch_unix"] = native.get("unix")
+            seq["dispatch_delta_ms"] = native.get("delta_ms")
+        core = (by_name.get("set_leader_core_call") or [None])[0]
+        if core:
+            seq["original_leader"] = core.get("original_leader")
+            seq["requested_actor"] = core.get("requested_actor")
+            seq["core_delta_ms"] = core.get("delta_ms")
+        # Camera anchors inside the same invocation/thread.
+        cam_names = ("transition_func_entry", "transition_pre_init", "transition_post_init",
+                     "transition_param_94_read", "transition_param_a0_read",
+                     "transition_fma_z_result", "transition_fma_vec_result")
+        cam_events = []
+        for ev in events:
+            if ev.get("name") in cam_names and ev.get("tid") == seq["tid"] and ev.get("invocation") == seq["invocation"]:
+                cam_events.append({"name": ev.get("name"), "qpc": ev.get("qpc"),
+                                   "unix": ev.get("unix"),
+                                   "delta_ms": round((ev.get("qpc", 0) - trigger_qpc) * 1000.0 / qpc_freq, 4)
+                                   if triggered and trigger_qpc else None})
+        cam_events.sort(key=lambda x: x.get("qpc") or 0)
+        seq["camera_events"] = cam_events
+        if cam_events and native:
+            seq["camera_init_delta_ms_from_dispatch"] = round(
+                (cam_events[0]["qpc"] - native["qpc"]) * 1000.0 / qpc_freq, 4)
+            seq["camera_last_delta_ms_from_dispatch"] = round(
+                (cam_events[-1]["qpc"] - native["qpc"]) * 1000.0 / qpc_freq, 4)
+
+    transition_pairs = []
+    for slot in invocations.values():
+        pre = next((x for x in slot["events"] if x["name"] == "transition_pre_init"), None)
+        post = next((x for x in slot["events"] if x["name"] == "transition_post_init"), None)
+        if not (pre and post):
+            continue
+        deltas = {}
+        for key in ("flag_90", "f_94", "f_98", "f_9c", "f_a0", "f_a4", "f_a8",
+                    "flag_ac", "flag_ad", "flag_ae"):
+            if isinstance(pre.get(key), (int, float)) and isinstance(post.get(key), (int, float)):
+                deltas[key] = round(post[key] - pre[key], 7)
+        transition_pairs.append({
+            "tid": slot["tid"], "invocation": slot["invocation"],
+            "struct_ptr": slot["struct_ptr"], "pre_seq": pre["seq"], "post_seq": post["seq"],
+            "pre_unix": pre["unix"], "post_unix": post["unix"],
+            "duration_ms": round((post["unix"] - pre["unix"]) * 1000.0, 4),
+            "pre": pre, "post": post, "delta": deltas,
+        })
     return {"path": trace["path"], "schema": header.get("schema"),
             "pid": header.get("pid"), "module_base": header.get("module_base"),
+            "profile": header.get("profile"),
             "duration_s": round(trace["duration_s"], 4),
             "events": len(events), "attempted": footer.get("attempted"),
             "dropped_capacity": footer.get("events_dropped_capacity"),
+            "triggered": triggered, "trigger_qpc": trigger_qpc,
+            "trigger_seq": trigger_seq,
+            "trigger_probe": footer.get("trigger_probe"),
+            "pre_trigger_capacity": footer.get("pre_trigger_capacity"),
+            "pre_trigger_events_kept": footer.get("pre_trigger_events_kept"),
+            "pre_trigger_dropped": footer.get("pre_trigger_dropped"),
+            "input_events": input_events,
+            "leader_sequences": list(leader_sequences.values()),
             "thread_count": footer.get("thread_count"),
+            "transition_events": transition_events,
+            "transition_invocations": list(invocations.values()),
+            "transition_pairs": transition_pairs,
             "probes": probes}
 
 
@@ -160,7 +338,8 @@ def load_markers(capture_path):
         kind, d = row.get("kind"), row.get("data", {})
         if kind == "marker":
             markers.append({"label": d.get("label"), "index": d.get("index"),
-                            "unix_s": row.get("unix_s")})
+                            "unix_s": row.get("unix_s"),
+                            "native_clock": d.get("native_clock")})
         elif kind == "sample":
             pawn = d.get("fields", {}).get("Pawn")
             if isinstance(pawn, str):

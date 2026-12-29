@@ -3,6 +3,7 @@ local Data = require('probe.data')
 local Leader = require('probe.leader')
 local Recorder = require('probe.recorder')
 local Hooks = require('probe.hooks')
+local Clock = require('probe.clock')
 local array = require('probe.json').array
 local ok, config = pcall(require, 'local_config')
 if not ok or type(config) ~= 'table' or type(config.capture_dir) ~= 'string' then
@@ -45,6 +46,9 @@ local capture_hooks, started, generation, exported = array(), nil, 0, false
 local capture_hook_status = array()
 local function log(msg) print('[UnrealProbe] '..msg..'\n') end
 local function emit(kind,data) capture:add(kind,data) end
+local function native_clock()
+    return Clock.read(config.capture_dir..'/native_clock_shared.bin')
+end
 local tracer = Hooks.new(emit, 12, 8, function()
     return capture.active
 end)
@@ -63,7 +67,7 @@ local function export(r, label, meta)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
     meta.probe_revision = 'camera-data-v10'
-    meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
+    meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; marker/recording_start native_clock carries shared tracer QPC+UTC timebase when present; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
     return saved
@@ -125,7 +129,7 @@ local function sample()
             if last_pawn and pawn~=last_pawn then
                 marker=marker+1
                 pawn_changed=true
-                emit('marker',{label='pawn_change',index=marker,from=last_pawn,to=pawn,sample_index=sample_index})
+                emit('marker',{label='pawn_change',index=marker,from=last_pawn,to=pawn,sample_index=sample_index,native_clock=native_clock()})
             end
             last_pawn=pawn
         elseif row.fields.Pawn==nil and entry.class then
@@ -187,7 +191,7 @@ bind('F8', function()
         if old then old:close(); emit('leader_status',{status='sidecar_exists'})
         else leader=Leader.new(path,capture_id,emit,interval) end
     end
-    emit('recording_start',{capture_id=capture_id,leader_probe=leader~=nil,hooks=capture_hooks, hook_status=capture_hook_status, interval_ms=interval,sample_mode=recorded_mode,duration_s=duration})
+    emit('recording_start',{capture_id=capture_id,leader_probe=leader~=nil,hooks=capture_hooks, hook_status=capture_hook_status, interval_ms=interval,sample_mode=recorded_mode,duration_s=duration,native_clock=native_clock()})
     log('recording started: '..recorded_mode..' / '..interval..' ms / '..duration..' s')
 end)
 bind('F11', function()
@@ -197,7 +201,7 @@ bind('F11', function()
 end)
 bind('F9', function()
     if not capture.active then log('start recording first'); return end
-    marker=marker+1; emit('marker',{label='manual', index=marker}); log('marker '..marker)
+    marker=marker+1; emit('marker',{label='manual', index=marker, native_clock=native_clock()}); log('marker '..marker)
 end)
 bind('F10', function()
     if not started then log('no capture yet'); return end

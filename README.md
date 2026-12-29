@@ -556,3 +556,14 @@ scenarios (stationary combat baseline, repeated character switching, ordinary
 movement) and the analysis command. No gameplay parameter is changed by the
 tracer; every patched byte is restored on stop and verified. No interactive
 combat results are claimed in this revision.
+
+Phase B adds the `phase_b` profile for the confirmed transition caller
+`0x1384A40..0x1384F4C`, bounded before/after snapshots at `+0x90..+0xAF`, a
+shared high-resolution clock file read by UnrealProbe markers, and fixes for
+WindowsPath JSON output and `ctypes.WinError` handling. The input-driven
+`phase_b_input` profile resolves `UEndPartyAPI:SetPartyLeaderType` (UFunction
+wrapper `0x143D004D4`, native `0x140F89A30`, core call `0x140F89A6C`) and uses a
+pre-trigger ring plus the confirmed camera chain to correlate manual D-pad
+dispatch with leader reassignment and camera transition. See
+COMBAT_CAMERA_NATIVE_TRACE.md for Phase A counts, Phase B static findings and
+exact capture commands; no gameplay parameter is modified.
