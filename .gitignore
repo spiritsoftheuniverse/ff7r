@@ -6,3 +6,6 @@ __pycache__/
 /CXXHeaderDump/
 /UE4SS_ObjectDump.txt
 /UnrealProbe/Scripts/sdk_plan.tsv
+/camera_leap_work/
+/tools/CameraLeap/bin/
+/tools/CameraLeap/obj/

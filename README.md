@@ -356,3 +356,10 @@ data events. Readability and loaded identities are not evidence of active rows.
 Verification is local mock testing only, not in-game v7 validation. There are
 no gameplay writes, asset loads, native reflection iterator calls, raw memory
 offsets, or GitHub Actions in this revision.
+
+## CameraLeapTime offline experiment
+
+See [CAMERA_LEAP.md](CAMERA_LEAP.md) for the targeted raw IoStore extraction,
+typed parser inspection, single-byte guarded staging, independent verification,
+isolated packing and baseline/test/rollback capture workflow. No change to the
+v7 runtime recorder is required. Start with inspection only.
