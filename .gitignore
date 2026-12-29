@@ -1,0 +1,4 @@
+/captures/
+/UnrealProbe/Scripts/local_config.lua
+__pycache__/
+*.pyc

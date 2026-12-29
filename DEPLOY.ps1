@@ -1,0 +1,74 @@
+[CmdletBinding()]
+param(
+    [string]$UE4SSRoot = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss',
+    [string]$CaptureDir = (Join-Path $PSScriptRoot 'captures'),
+    [string[]]$ExtraHook = @(),
+    [string]$CameraClass = 'PlayerCameraManager',
+    [string]$ControllerClass = 'PlayerController'
+)
+$ErrorActionPreference = 'Stop'
+$owner = 'spiritsoftheuniverse/ff7r:UnrealProbe:v1'
+$mods = Join-Path $UE4SSRoot 'Mods'
+$target = Join-Path $mods 'UnrealProbe'
+$source = Join-Path $PSScriptRoot 'UnrealProbe'
+if (Get-Process -Name 'ff7rebirth*' -ErrorAction SilentlyContinue) { throw 'Close Rebirth first.' }
+if (!(Test-Path -LiteralPath $mods -PathType Container)) { throw "UE4SS Mods directory does not exist: $mods" }
+if (!(Test-Path -LiteralPath (Join-Path $source 'Scripts\main.lua') -PathType Leaf)) { throw 'Probe source missing.' }
+function Assert-Owned([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $Path" }
+    $marker = Join-Path $Path '.unrealprobe-owner'
+    if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne $owner) {
+        throw "Refusing to overwrite an unowned mod: $Path"
+    }
+}
+if (Test-Path -LiteralPath $target) { Assert-Owned $target }
+$abs = [IO.Path]::GetFullPath($CaptureDir)
+$targetAbs = [IO.Path]::GetFullPath($target).TrimEnd('\')
+if ($abs.TrimEnd('\') -ieq $targetAbs -or $abs.StartsWith($targetAbs + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Capture directory must be outside the installed mod.'
+}
+foreach ($hook in $ExtraHook) {
+    if ($hook -notmatch '^/[^\s]+:[^\s]+$') { throw "Invalid exact UFunction path: $hook" }
+}
+foreach ($class in @($CameraClass,$ControllerClass)) {
+    if ($class -notmatch '^[A-Za-z0-9_]+$') { throw "Invalid short class name: $class" }
+}
+New-Item -ItemType Directory -Path $abs -Force | Out-Null
+function LuaString([string]$Value) {
+    if ($Value -match '[\x00-\x1f]') { throw 'Control characters in Lua config value.' }
+    return '"' + $Value.Replace('\','\\').Replace('"','\"') + '"'
+}
+$hooks = ($ExtraHook | ForEach-Object { LuaString $_ }) -join ', '
+$config = @"
+return {
+    capture_dir = $(LuaString ($abs.Replace('\','/'))),
+    profile = "profiles.rebirth_camera",
+    extra_hooks = {$hooks},
+    sample_classes = {PlayerCameraManager=$(LuaString $CameraClass), PlayerController=$(LuaString $ControllerClass)}
+}
+"@
+# Stage outside Mods, so even a failed deployment never leaves an enabled second copy.
+$stage = Join-Path $UE4SSRoot ('.unrealprobe-stage-' + [Guid]::NewGuid().ToString('N'))
+$backup = Join-Path $UE4SSRoot ('.unrealprobe-backup-' + [Guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $source 'Scripts') -Destination $stage -Recurse
+    Copy-Item -LiteralPath (Join-Path $source 'enabled.txt') -Destination $stage
+    [IO.File]::WriteAllText((Join-Path $stage 'Scripts\local_config.lua'), $config, (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $stage '.unrealprobe-owner'), $owner)
+    if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup }
+    try { Move-Item -LiteralPath $stage -Destination $target }
+    catch {
+        if ((Test-Path -LiteralPath $backup) -and !(Test-Path -LiteralPath $target)) {
+            Move-Item -LiteralPath $backup -Destination $target
+        }
+        throw
+    }
+    if (Test-Path -LiteralPath $backup) { Assert-Owned $backup; Remove-Item -LiteralPath $backup -Recurse -Force }
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+}
+Write-Host "Installed $target"
+Write-Host "Captures: $abs"
+Write-Host 'No mods.txt, PAKs, saves or other mods changed. Restart the game.'
