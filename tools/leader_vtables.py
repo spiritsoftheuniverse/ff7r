@@ -1,6 +1,6 @@
 """Read-only Windows companion for fresh UnrealProbe v10 leader sidecars.
 
-No injection, process writes, pointer scans, or calls into the game. A result
+The vtable CLI performs no injection, process writes, pointer scans, or calls into the game. A result
 validates a contemporaneous vptr candidate, not UObject lifetime or identity.
 """
 import argparse
@@ -113,12 +113,14 @@ def watch_files(capture_dir, existing, read, base, sections, deadline, emit):
     return total
 
 
-def windows_process(pid, exe):
+def windows_process(pid, exe, *, camera_access=False, writable=False):
+    """Default legacy reader; opt-in extended handle for the v12 camera tool."""
+    require(not writable or camera_access, "write access requires camera backend")
     from ctypes import wintypes as W
     k=C.WinDLL("kernel32",use_last_error=True)
     def bind(name, restype, *args):
         fn=getattr(k,name); fn.restype=restype; fn.argtypes=args; return fn
-    handle=bind("OpenProcess",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)(0x1010,False,pid)
+    handle=bind("OpenProcess",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)((0x1438 if writable else 0x1410) if camera_access else 0x1010,False,pid)
     if not handle: raise C.WinError(C.get_last_error())
     close=bind("CloseHandle",W.BOOL,W.HANDLE)
     try:
@@ -154,7 +156,42 @@ def windows_process(pid, exe):
             if not rpm(handle,at,data,length,C.byref(got)) or got.value!=length:
                 raise OSError(f"ReadProcessMemory failed at {at:#x}")
             return data.raw
-        return read,base,size,lambda:close(handle)
+        if not camera_access:
+            return read,base,size,lambda:close(handle)
+        times=bind("GetProcessTimes",W.BOOL,W.HANDLE,*([C.POINTER(W.FILETIME)]*4))
+        exited=bind("GetExitCodeProcess",W.BOOL,W.HANDLE,C.POINTER(W.DWORD))
+        def identity():
+            created,ended,kernel,user=(W.FILETIME() for _ in range(4))
+            code=W.DWORD()
+            require(times(handle,C.byref(created),C.byref(ended),C.byref(kernel),C.byref(user))
+                    and exited(handle,C.byref(code)) and code.value==259,
+                    "process is not live")
+            return (created.dwHighDateTime<<32)|created.dwLowDateTime
+        identity()
+        class MBI(C.Structure):
+            _fields_=[("BaseAddress",C.c_void_p),("AllocationBase",C.c_void_p),
+                      ("AllocationProtect",W.DWORD),("PartitionId",W.WORD),
+                      ("RegionSize",C.c_size_t),("State",W.DWORD),
+                      ("Protect",W.DWORD),("Type",W.DWORD)]
+        vq=bind("VirtualQueryEx",C.c_size_t,W.HANDLE,C.c_void_p,C.POINTER(MBI),C.c_size_t)
+        def private_region(at):
+            m=MBI()
+            require(vq(handle,at,C.byref(m),C.sizeof(m))==C.sizeof(m)
+                    and m.State==0x1000 and m.Type==0x20000 and m.Protect==4
+                    and m.BaseAddress and m.AllocationBase
+                    and m.BaseAddress<=at<m.BaseAddress+m.RegionSize,
+                    "target is not committed private PAGE_READWRITE memory")
+            return [m.AllocationBase,m.BaseAddress,m.RegionSize]
+        write=None
+        if writable:
+            wpm=bind("WriteProcessMemory",W.BOOL,W.HANDLE,C.c_void_p,C.c_void_p,C.c_size_t,C.POINTER(C.c_size_t))
+            def write(at, value):
+                require(value in (b"\x01",b"\x03"),"only camera trial bytes allowed")
+                private_region(at)
+                data=C.create_string_buffer(value); got=C.c_size_t()
+                require(wpm(handle,at,data,1,C.byref(got)) and got.value==1,
+                        "one-byte WriteProcessMemory failed")
+        return read,base,size,lambda:close(handle),identity,private_region,write
     except BaseException:
         close(handle)
         raise

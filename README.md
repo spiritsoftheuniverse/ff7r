@@ -483,3 +483,59 @@ leader-change-specific duration field or interpolation calculation. No live
 writes, hooks, packaging, executable changes or save edits in this revision.
 No UE4SS redeployment is needed. Mock tests exercise PE bounds and RVA mapping,
 RIP candidates, registration pointers and a synthetic MSVC RTTI chain.
+
+## v12: fingerprint-pinned runtime CameraLeapTime trial
+
+This standalone Windows Python companion uses the v11 executable fingerprint and
+Iceman's native disassembly, not the earlier float cache or asset patch. It checks
+the disk SHA-256, PE timestamp/layout, loaded module identity, and exact native
+instruction bytes (including the signed-byte load and downstream division).
+The ASLR-aware chain is `*(base+0x91D8580)`, then `+0x100` dereferenced,
+then `+0x28` dereferenced, then signed byte `+0x45`. The observed native scale
+is proportional to this byte; reducing 3 to 1 may accelerate camera travel, but
+actual leader-change settling time needs measurement.
+
+Launch the game, enter a stable battle (no loading or menus), and use 64-bit
+Python from PowerShell. Close any prior asset-patch experiment first.
+
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+$exe = "F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe"
+$game = Get-Process | Where-Object { $_.Path -eq $exe }
+if (@($game).Count -ne 1) { throw "Expected exactly one running Rebirth process" }
+$gamePid = $game.Id
+$state = ".\captures\camera-leap-v12-$gamePid-$(Get-Date -Format yyyyMMdd-HHmmssfff).json"
+New-Item -ItemType Directory -Force .\captures | Out-Null
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe
+```
+
+The default is read-only. Only proceed if it reports `live_value: 3` and
+`eligible_for_trial: true`. F8 can capture a baseline; stop/finish the recorder
+before applying. Explicit trial, then a second F8 capture:
+
+```powershell
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe --apply 1 --state $state
+```
+
+Restore before leaving battle, saving, or changing camera settings:
+
+```powershell
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe --restore --state $state
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe
+```
+
+The trial permits only 3-to-1; zero is rejected because the native calculation
+uses the result as a divisor. Restore permits only the matching process
+creation time, executable, module base, entire pointer chain, memory allocation
+and current byte (1, or already restored 3). A new journal is flushed before any
+write; no overwrite or automatic retry. Keep the journal until restoration is
+confirmed. The tool checks committed private read/write memory and never changes
+page protections. No executable, PAK, UE4SS, or save files are directly edited.
+The process may independently serialize settings; avoid saving during the test.
+An external read/check/write cannot make object lifetimes atomic; the game may
+replace memory between checks. If the chain changes, the process exits, or
+readback fails, do not force restoration: inspect again and, if unsafe, exit the
+game without saving. Never reuse a journal across game launches. No injection
+or new UE4SS deployment is needed for this companion. Existing F8 capture and
+deployment remain unchanged. Mock tests are not live Windows/game validation.
