@@ -360,6 +360,7 @@ offsets, or GitHub Actions in this revision.
 ## CameraLeapTime offline experiment
 
 See [CAMERA_LEAP.md](CAMERA_LEAP.md) for the targeted raw IoStore extraction,
-typed parser inspection, single-byte guarded staging, independent verification,
+v9 Python frozen-image inspection (including the empty unversioned inner
+header that caused the upstream API error), single-byte guarded staging, verification,
 isolated packing and baseline/test/rollback capture workflow. No change to the
 v7 runtime recorder is required. Start with inspection only.

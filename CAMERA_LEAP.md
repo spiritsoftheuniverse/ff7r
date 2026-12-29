@@ -1,5 +1,50 @@
-# CameraLeapTime experiment (offline, v8 investigation)
+# CameraLeapTime experiment (offline, v9)
  
+## v9: inner asset header fix
+
+The reported FF7R2.DataObject.API 1.2.1 error ("Inner asset tags found. Not
+supported yet.") is misleading for the supplied asset. The UE4 IoStore package
+flags include PKG_UnversionedProperties (0x2000). The export begins with the
+empty terminal unversioned fragment (little-endian uint16 0x0100), followed by
+a uint32 zero (no export GUID). The upstream InnerAsset reader instead expects
+an eight-byte tagged FName None followed by that uint32.
+
+The new dependency-free Python decoder is the supported route for this asset;
+it bypasses that upstream limitation without modifying the installed NuGet
+assembly or normalizing the original header. Both empty tagged and empty
+unversioned property headers are supported. Nonempty property streams, GUIDs,
+other frozen layouts and non-byte columns are rejected, not skipped blindly.
+
+Format references (pinned):
+- [Upstream InnerAsset.cs](https://github.com/Synthlight/FF7R2-DataObject-Parser/blob/5e7bef8921ddec50b2feba36c8b37abd38bbe228/DataObject%20API/DataObject/InnerAsset.cs)
+- [Upstream frozen-format source](https://github.com/Synthlight/FF7R2-DataObject-Parser/tree/5e7bef8921ddec50b2feba36c8b37abd38bbe228/DataObject%20API)
+  (FrozenObject, Key, Property, MemoryImagePtr, SparseArrayProxy, ArrayProxy,
+  MemoryImageName, FPackageSummary, FExportMapEntry).
+- [CUE4Parse v1.2.1](https://github.com/FabianFG/CUE4Parse/tree/v1.2.1)
+  (FFragment, FUnversionedHeader, EPackageFlags and FF7FPropertyTagType).
+
+The supplied 3296-byte binary and v7 SDK report were decoded locally. The
+single export is CommonSaveDataConfig, with 36 serialized ByteProperty
+descriptors (all match the SDK field names), seven keys, and seven entries.
+Serialized descriptor order differs from SDK declaration order. The decoder
+follows the frozen relative pointers, relocates names and validates the
+serialized row hash chains; it never uses a hardcoded row or field offset.
+
+| Row | CameraLeapTime | Observed file offset |
+|---|---:|---:|
+| Default | 3 | 0x92B |
+| E3 | 3 | 0x94F |
+| PlayableDemo | 3 | 0x973 |
+| MediaDemo | 3 | 0x997 |
+| Expansion1 | 3 | 0x9BB |
+| Expansion2 | 3 | 0x9DF |
+| Expansion3 | 3 | 0xA03 |
+
+These offsets are observations of the supplied binary only, not patch inputs.
+All seven values are 3. This proves storage identity and original byte values,
+not which row is used, whether the field is an enum, or whether it controls
+battle leader-switch camera motion.
+
 ## Evidence and chosen parser
 
 The v7 discovery header was camera-data-v7, with 186 retained / zero dropped
@@ -21,7 +66,7 @@ Existing tools avoid reinventing the frozen format:
   visual cross-checking. Its CSV importer applies rows by position, so do not
   use CSV import for the isolated experiment.
 - [FF7R2.DataObject.API 1.2.1](https://www.nuget.org/packages/FF7R2.DataObject.API/1.2.1)
-  is the pinned dependency. Reviewed parser source at
+  is the pinned dependency of the legacy C# adapter. Reviewed parser source at
   [Synthlight/FF7R2-DataObject-Parser 5e7bef8](https://github.com/Synthlight/FF7R2-DataObject-Parser/tree/5e7bef8921ddec50b2feba36c8b37abd38bbe228):
   IoStoreAsset loads names, imports, exports, bundle and graph metadata and
   then the inner export containing a frozen object. FrozenObject reconstructs
@@ -32,7 +77,7 @@ Existing tools avoid reinventing the frozen format:
   [named CommonSaveDataConfig fields](https://github.com/Synthlight/FF7R2-DataObject-Parser/blob/5e7bef8921ddec50b2feba36c8b37abd38bbe228/DataObject%20API/Constants/CommonSaveDataConfigProperties.cs)
   and [row names](https://github.com/Synthlight/FF7R2-DataObject-Parser/blob/5e7bef8921ddec50b2feba36c8b37abd38bbe228/DataObject%20API/Constants/CommonSaveDataConfigRows.cs)
   (Default, E3, Expansion1/2/3, MediaDemo, PlayableDemo). Those are upstream
-  declarations, not verified contents of this installation.
+  declarations, now also confirmed in the uploaded asset.
 - [UnrealReZen](https://github.com/rm-NoobInCoding/UnrealReZen) packages an
   edited raw asset; use a Rebirth-compatible build. A
   [Rebirth community example](https://www.nexusmods.com/finalfantasy7rebirth/mods/1824)
@@ -50,10 +95,9 @@ git pull --ff-only origin main
 $game = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH'
 $work = Join-Path $PWD 'camera_leap_work'
 New-Item -ItemType Directory -Force "$work\original" | Out-Null
-dotnet --list-sdks
 ```
 
-Install the .NET 8 SDK if not present (not merely the Desktop Runtime).
+Python 3 is sufficient for v9; no .NET build is needed.
 Use FModel with the game archive directory
 `F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Content\Paks`.
 Disable other mods in the archive view, select a stock container, navigate
@@ -69,25 +113,19 @@ If missing, regenerate it using the v7 README commands.
 ```powershell
 $asset = "$work\original\CommonSaveDataConfig.uasset"
 $sdk = Join-Path $PWD 'captures\sdk_camera.json'
-$project = '.\tools\CameraLeap\CameraLeap.csproj'
-dotnet build $project -c Release
-if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-dotnet run --project $project -c Release --no-build -- inspect $asset $sdk "$work\inspection.json"
+py -3 .\tools\camera_leap_asset.py inspect $asset $sdk "$work\inspection-v9.json"
 if ($LASTEXITCODE -ne 0) { throw 'Inspection failed; do not patch' }
-Get-Content "$work\inspection.json"
+Get-Content "$work\inspection-v9.json"
 ```
 
-The adapter requires the exact filename, a matching asset name in the package
-name map, a matching complete all-byte row schema from the SDK, unique row and
-field names, a Default row, and matching parsed/backing bytes. It prints every
-row's CameraLeapTime and writes all row values plus asset and SDK SHA-256.
-Package provenance also requires the FModel stock source path above; a name-map
-hit is not independent export identity proof. For an additional check, open
-the original in the Rebirth Data Object Editor and compare the row values.
+You can also point $asset directly to the original FModel raw export.
+The decoder validates the internal package and export identity, declared
+ranges, name relocations, scalar schema, sparse keys and row entries. It
+prints every row's CameraLeapTime and writes all row values plus input SHA-256
+hashes. Output inspection files must be new; use a fresh filename if rerunning.
+The old C# adapter remains available for legacy packages, but is not the
+supported route for this unversioned export.
 
-**First handoff: send inspection.json only.** No raw game asset or save file is
-needed. If this fails, send the error, not guessed offsets. The baseline value
-and application domain cannot be established with only the uploaded SDK report.
 
 ## 2. Prepare an isolated candidate after reviewing the inspection
 
@@ -99,10 +137,10 @@ Default is a candidate row, not proof it is consumed by the active save.
 
 ```powershell
 $row = 'Default'
-$old = Read-Host 'Enter the verified original byte from inspection.json'
+$old = Read-Host 'Enter the verified original byte from inspection-v9.json'
 $new = Read-Host 'Enter the agreed test byte'
 $stage = Join-Path $work ('trial-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-dotnet run --project $project -c Release --no-build -- patch $asset $sdk "$work\inspection.json" $row $old $new $stage
+py -3 .\tools\camera_leap_asset.py patch $asset $sdk "$work\inspection-v9.json" $row $old $new $stage
 if ($LASTEXITCODE -ne 0) { throw 'Patch rejected' }
 py -3 .\tools\camera_leap_verify.py $asset $sdk $stage
 if ($LASTEXITCODE -ne 0) { throw 'Verification failed; do not pack' }
@@ -113,9 +151,10 @@ CommonSaveDataConfig.uasset plus a patch.json outside the pack input.
 It refuses stale inspections, mismatched original or ambiguous properties.
 It reopens the result and verifies the entire parsed table changes at only
 one row/field, with exactly one differing file byte and unchanged file length.
-The separate Python verifier checks the reported parsed delta and actual file
-bytes/hashes, not the serialized parser independently. The original is never
-overwritten.
+The separate verifier checks the reported delta and actual file bytes/hashes,
+then freshly decodes both binaries with the same frozen-image parser and
+checks the derived offset. It is not a second independent parser. The original
+is never overwritten.
 
 ## 3. Pack away from the game and check before install
 
@@ -185,10 +224,20 @@ does not control leader switches.
 
 ## Validation and limits
 
-Local Python synthetic verifier tests cover one-byte success, multi-byte
-rejection, other-row changes, stale SDK/original and extra packaged content.
-Existing Lua/Python mock tests remain unchanged. The work environment has no
-dotnet or PowerShell; the new adapter was reviewed against the published
-parser/API but was not built or run there. No real asset was supplied and no
-actual byte, offset, legal setting range, game behavior or mod packing was
-verified. No GitHub Actions. Only source is committed.
+Local Lua mock and Python suite passed (19 Python tests, including a private
+actual-file regression). The fixtures exercise both header formats, shifted
+layout, different SDK/serialized order, invalid pointers, hash chains,
+unsupported property streams, stale inspection, forged manifest and exact
+one-byte staging. The local private test decoded the uploaded binary and
+staged a temporary Default 3 -> 1 trial, then verified the original was
+unchanged. That trial does not establish legal setting values or effects.
+No game installation, container packing or in-game test was performed.
+The legacy C# project is unchanged and was not built here. The private asset,
+SDK report and generated stages are not committed. No GitHub Actions.
+
+To run the optional actual-asset regression locally:
+```powershell
+$env:UNREALPROBE_TEST_ASSET = $asset
+$env:UNREALPROBE_TEST_SDK = $sdk
+py -3 -m unittest discover -s tests -v
+```

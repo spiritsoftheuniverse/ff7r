@@ -1,5 +1,7 @@
 """Independently check a CameraLeap test stage before packing (no writes)."""
 import argparse
+import copy
+from camera_leap_asset import PARSER as FROZEN_PARSER, decode
 import hashlib
 import json
 from pathlib import Path
@@ -22,14 +24,14 @@ def require(condition, message):
 def verify(original, sdk, stage):
     """Require matching source/SDK hashes, one changed byte and exact parsed row delta."""
     original, sdk, stage = map(Path, (original, sdk, stage))
-    require(original.name == RELATIVE.name, "wrong source filename")
     content = stage / "content"
     patched = content / RELATIVE
     require({p.relative_to(content) for p in content.rglob("*") if p.is_file()} == {RELATIVE},
             "stage must contain exactly the target asset")
     require(not any(p.is_symlink() for p in content.rglob("*")), "symlink in stage")
     m = json.loads((stage / "patch.json").read_text(encoding="utf-8-sig"))
-    require((m["package"], m["field"], m["parser"]) == (PACKAGE, FIELD, PARSER), "wrong target or parser")
+    require((m["package"], m["field"]) == (PACKAGE, FIELD) and m["parser"] in (PARSER, FROZEN_PARSER), "wrong target or parser")
+    require(m["parser"] == FROZEN_PARSER or original.name == RELATIVE.name, "wrong source filename")
     before, after, sdk_bytes = original.read_bytes(), patched.read_bytes(), sdk.read_bytes()
     require(0 < len(before) <= 16 * 1024 * 1024 and len(before) == len(after), "asset size mismatch")
     require(sha(before) == m["original_sha256"] and sha(after) == m["patched_sha256"] and
@@ -49,11 +51,17 @@ def verify(original, sdk, stage):
     for side, digest in (("original", sha(before)), ("patched", sha(after))):
         s = m[side]
         require((s["package"], s["parser"], s["asset_sha256"], s["sdk_sha256"]) ==
-                (PACKAGE, PARSER, digest, sha(sdk_bytes)), "inspection provenance mismatch")
+                (PACKAGE, m["parser"], digest, sha(sdk_bytes)), "inspection provenance mismatch")
         require("Default" in s["rows"] and all(set(fields) == schema and
                 all(type(v) is int and 0 <= v <= 255 for v in fields.values()) for fields in s["rows"].values()),
                 "invalid parsed rows")
-    expected = m["original"]["rows"]
+    if m["parser"] == FROZEN_PARSER:
+        first, first_offsets = decode(before, sdk_bytes)
+        second, second_offsets = decode(after, sdk_bytes)
+        require(first == m["original"] and second == m["patched"] and
+                first_offsets == second_offsets and first_offsets.get((row, FIELD)) == offset,
+                "serialized reparse mismatch")
+    expected = copy.deepcopy(m["original"]["rows"])
     require(row in expected and expected[row][FIELD] == old, "original row mismatch")
     expected[row][FIELD] = new
     require(expected == m["patched"]["rows"], "unexpected parsed row delta")
