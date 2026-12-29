@@ -2,11 +2,12 @@
 param(
     [string]$UE4SSRoot = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ue4ss',
     [string]$CaptureDir = '',
-    [ValidateSet('minimal','empty','full')][string]$SampleMode = 'minimal',
-    [ValidateRange(16,1000)][int]$IntervalMs = 100,
+    [ValidateSet('transition','minimal','empty','full')][string]$SampleMode = 'transition',
+    [ValidateRange(16,1000)][int]$IntervalMs = 16,
+    [ValidateRange(1,120)][int]$DurationSeconds = 20,
     [string[]]$ExtraHook = @(),
-    [string]$CameraClass = 'PlayerCameraManager',
-    [string]$ControllerClass = 'PlayerController'
+    [string]$CameraClass = 'EndPlayerCameraManager',
+    [string]$ControllerClass = 'EndPlayerControllerBP_C'
 )
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($CaptureDir)) { $CaptureDir = Join-Path $PSScriptRoot 'captures' }
@@ -49,6 +50,7 @@ return {
     profile = "profiles.rebirth_camera",
     sample_mode = "$SampleMode",
     interval_ms = $IntervalMs,
+    duration_s = $DurationSeconds,
     extra_hooks = {$hooks},
     sample_classes = {PlayerCameraManager=$(LuaString $CameraClass), PlayerController=$(LuaString $ControllerClass)}
 }

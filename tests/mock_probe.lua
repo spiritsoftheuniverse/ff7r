@@ -16,6 +16,12 @@ local tiny=Recorder.new(5,200,100)
 tiny:reset()
 assert(not tiny:add('test', {long=string.rep('a',300)}))
 assert(tiny.dropped==1 and tiny.bytes==0)
+local deferred=Recorder.new(2,1024,512,true)
+deferred:reset()
+assert(deferred:add('test',{value=1}))
+assert(deferred:add('test',{long=string.rep('a',1000)}))
+assert(not deferred:add('test',{value=3}))
+assert(deferred:export(dir..'/deferred.jsonl',{mode='mock'}))
 local function object(name, fields)
     local o=fields or {}
     function o:IsValid() return true end
@@ -23,18 +29,28 @@ local function object(name, fields)
     return o
 end
 local f=object('Function /Script/Engine.PlayerController:SetViewTargetWithBlend')
-local c=object('Class /Script/Engine.PlayerCameraManager')
+local c=object('Class /Script/End.EndPlayerCameraManager')
+local base=object('Class /Script/Engine.PlayerCameraManager')
+local controller_class=object('BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C')
+function base:GetSuperStruct() return nil end
+function base:ForEachProperty(cb) cb({GetFName=function() return {ToString=function() return 'BlendTimeToGo' end} end}) end
+function base:ForEachFunction(cb) cb(f) end
+function controller_class:GetSuperStruct() return nil end
+-- Simulate a failing native iterator and an unavailable function iterator.
+function controller_class:ForEachProperty(cb) error('mock native iterator failure') end
 function c:IsClass() return true end
-function c:GetSuperStruct() return nil end
+function c:GetSuperStruct() return base end
 function c:ForEachProperty(cb)
+    cb({GetFName=function() return {ToString=function() return 'SwitchInterpolationSpeed' end} end})
     cb({GetFName=function() return {ToString=function() return 'CameraCachePrivate' end} end,
         GetFullName=function() return 'StructProperty CameraCachePrivate' end})
 end
 function c:ForEachFunction(cb) cb(f) end
-local cam=object('PlayerCameraManager /Game/Test.Camera', {CameraCachePrivate={POV={Location={X=1,Y=2,Z=3}, FOV=90}}})
+local cam=object('EndPlayerCameraManager /Game/Test.Camera', {BlendTimeToGo=0.5,SwitchInterpolationSpeed=9,CameraCachePrivate={POV={Location={X=1,Y=2,Z=3}, FOV=90}}})
 function cam:GetClass() return c end
 function cam:IsClass() return false end
-local pc=object('PlayerController /Game/Test.Controller',{PlayerCameraManager=cam})
+local pc=object('EndPlayerControllerBP_C /Game/Test.Controller',{PlayerCameraManager=cam,Pawn=object('Cloud /Game/Test.Cloud')})
+function pc:GetClass() return controller_class end
 local keys, registered, loop, queue = {}, {}, nil, {}
 Key={F6='F6',F7='F7',F8='F8',F9='F9',F10='F10',F11='F11'}
 function RegisterKeyBind(k,cb) keys[k]=cb end
@@ -43,11 +59,13 @@ local function flush()
     while #queue>0 do table.remove(queue,1)() end
 end
 local function press(k) keys[k](); flush() end
-function LoopAsync(ms,cb) assert(ms==100); loop=cb end
-function ForEachUObject(cb) cb(c,0,0); cb(cam,0,1) end
+function LoopAsync(ms,cb) assert(ms==16); loop=cb end
+function ForEachUObject() error('global scan forbidden in targeted discovery') end
+local searches=0
 function FindFirstOf(name)
-    if name=='PlayerCameraManager' then return cam end
-    if name=='PlayerController' then return pc end
+    searches=searches+1
+    if name=='EndPlayerCameraManager' then return cam end
+    if name=='EndPlayerControllerBP_C' then return pc end
 end
 function StaticFindObject(path)
     if path=='/Script/Engine.PlayerController:SetViewTargetWithBlend' then return f end
@@ -64,6 +82,7 @@ assert(loop and next(keys))
 press('F6')
 press('F7')
 press('F8')
+local initial_searches=searches
 loop(); loop(); assert(#queue==1); flush()
 local path='/Script/Engine.PlayerController:SetViewTargetWithBlend'
 local param={get=function() return pc end}
@@ -71,11 +90,26 @@ local number={get=function() return 0.25 end}
 assert(select('#',registered[path][1](param,number))==0)
 press('F9')
 cam.CameraCachePrivate.POV.Location.X=10
+cam.BlendTimeToGo=0.25
+pc.Pawn=object('Tifa /Game/Test.Tifa')
 loop(); flush()
+assert(searches==initial_searches)
 assert(select('#',registered[path][2](param,number))==0)
 press('F8')
 press('F8') -- refused until export
+press('F11') -- select minimal after stop, header must preserve transition mode
 press('F10')
 press('F7')
 assert(not next(registered))
+press('F11') -- empty
+press('F8')
+local empty_searches=searches
+loop(); flush(); assert(searches==empty_searches)
+-- Force coarse duration expiry while keeping the mock otherwise deterministic.
+local actual_time=os.time
+local future=actual_time()+21
+os.time=function() return future end
+loop(); flush()
+os.time=actual_time
+press('F10')
 print('Mock probe checks passed')

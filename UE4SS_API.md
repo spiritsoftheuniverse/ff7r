@@ -2,8 +2,8 @@
 The framework is based on documented UE4SS Lua APIs and reviewed upstream source.
 Checked upstream v3.0.1 commit `d935b5b23bac03b65c14ae38382b02007204cc2e`
 and main snapshot `5ae7451eb12d2af09bc084e37ea5b11c58ac5d7d`.
-The installed Rebirth fork/version is **not** known; runtime compatibility is
-not claimed. Capability checks fail closed if mandatory globals are absent.
+The supplied Rebirth log identifies **3.0.1 Beta c0a8d4c**. The baseline sampler
+worked; revised discovery is not yet runtime-tested. Capability checks fail closed if mandatory globals are absent.
 
 - [RegisterHook](https://docs.ue4ss.com/lua-api/global-functions/registerhook.html)
   and [UnregisterHook](https://docs.ue4ss.com/lua-api/global-functions/unregisterhook.html):
@@ -40,3 +40,20 @@ not claimed. Capability checks fail closed if mandatory globals are absent.
   Mods/<name>/Scripts/main.lua. [Main UE4SSProgram.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/5ae7451eb12d2af09bc084e37ea5b11c58ac5d7d/UE4SS/src/UE4SSProgram.cpp)
   explicitly starts mods with enabled.txt, in addition to mods.txt. LuaMod.cpp
   configures its Scripts directory on package.path.
+
+
+## Exact installed-build upstream review
+- [c0a8d4c LuaUStruct.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUStruct.cpp):
+  GetSuperStruct and both member enumerators exist. Call them directly, outside
+  ForEachUObject callbacks. The observed failure is inside the native iterator;
+  the exact cause has not been established.
+- [LuaUClass.hpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/include/LuaType/LuaUClass.hpp)
+  uses UStruct as Super; [LuaUObject.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/LuaType/LuaUObject.cpp)
+  auto-constructs UClass wrappers and GetClass uses UClass::construct.
+- [LuaUObject.hpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/include/LuaType/LuaUObject.hpp):
+  Reflection():GetProperty(name) is a named lookup, not an enumeration API.
+  F6 records its observed result for the candidate top-level paths where available.
+- [LuaMod.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/Mod/LuaMod.cpp):
+  StaticFindObject(path) auto-constructs an object wrapper; used only for exact
+  class re-resolution and named UFunction candidates. ForEachUObject is not used
+  in the revised F6 path. No unsupported cast or raw offset is introduced.

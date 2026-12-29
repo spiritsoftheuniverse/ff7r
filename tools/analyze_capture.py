@@ -41,6 +41,8 @@ def summarize(path, window=20):
     kinds, hooks, classes, missing, transitions = (Counter() for _ in range(5))
     markers, candidates, samples = [], {}, {}
     last = {}
+    pawn_switches = []
+    last_pawn = {}
     for i, row in enumerate(events):
         kind, d = row["kind"], row["data"]
         kinds[kind] += 1
@@ -52,6 +54,8 @@ def summarize(path, window=20):
                 "functions": d.get("functions", []), "properties": d.get("properties", []),
                 "super": d.get("super"), "functions_available": d.get("functions_available"),
                 "properties_available": d.get("properties_available"),
+                "property_error": d.get("property_error"), "function_error": d.get("function_error"),
+                "properties_capped": d.get("properties_capped"), "functions_capped": d.get("functions_capped"),
             }
         elif kind == "sample":
             cls, obj = d.get("requested_class"), d.get("object")
@@ -60,6 +64,15 @@ def summarize(path, window=20):
                 missing[f"{cls}: instance"] += 1
             for field in d.get("missing", []):
                 missing[f"{cls}: {field}"] += 1
+            pawn = d.get("fields", {}).get("Pawn")
+            if obj and isinstance(pawn, str):
+                previous = last_pawn.get(label)
+                if previous is not None and pawn != previous:
+                    pawn_switches.append({"seq": row["seq"], "sample_index": d.get("sample_index"),
+                                          "lua_clock_s": row.get("lua_clock_s"), "from": previous, "to": pawn})
+                last_pawn[label] = pawn
+            elif "Pawn" in d.get("missing", []) or obj is None:
+                last_pawn.pop(label, None)
             bucket = samples.setdefault(label, {"count": 0, "numeric": {}})
             bucket["count"] += 1
             for field, value in d.get("fields", {}).items():
@@ -82,7 +95,11 @@ def summarize(path, window=20):
     return {"file": str(path), "metadata": meta, "footer": footer, "event_counts": dict(kinds),
             "hook_counts": dict(hooks), "class_count": len(classes), "classes": candidates,
             "samples": samples, "missing_fields": dict(missing), "field_changes": dict(transitions),
-            "markers": markers,
+            "markers": markers, "pawn_switches": pawn_switches,
+            "interpolation_candidates": [r["data"] for r in events if r["kind"] == "interpolation_candidate"],
+            "field_probes": [r["data"] for r in events if r["kind"] == "field_probe"],
+            "property_probes": [r["data"] for r in events if r["kind"] == "property_probe"],
+            "function_probes": [r["data"] for r in events if r["kind"] == "function_probe"],
             "discovery": [r["data"] for r in events if r["kind"] == "discovery_summary"]}
 
 

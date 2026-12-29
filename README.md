@@ -33,11 +33,12 @@ Run discovery while in a real battle, not at startup or in a loading screen.
 
 | Key | Action |
 | --- | --- |
-| F6 | Scan live reflected object array, export discovery JSONL immediately |
+| F6 | Discover resolved camera/controller class chains, export discovery JSONL immediately |
 | F7 | Attach selected, already-loaded UFunctions; second press detaches |
 | F8 | Start recording; second press stops (unexported recording protected) |
 | F9 | Numbered event marker (while recording) |
 | F10 | Stop if necessary and export recorded JSONL |
+| F11 | Cycle transition, minimal, empty, full (when stopped) |
  
 If F6-F10 overlap existing mod keybinds, edit the key names in `Scripts/main.lua`
 before redeploying. No hooks or object enumeration happen automatically at startup.
@@ -45,10 +46,11 @@ Hooks only trace when recording. Restart rather than hot-reloading while debuggi
 the first runtime integration. F7 detach after export.
 
 ### First evidence collection
-1. Enter battle with at least two controllable party members; press F6.
-2. Press F8, wait a second, press F9 immediately **before** switching to another
-   party member. Allow the transition to settle. Repeat 2–3 times, with pauses.
-   F8 stops, F10 exports. This is the sample-only baseline.
+1. Enter battle with at least two controllable party members; press F6 and wait for export.
+2. Press F8, wait a second, switch between party members 3–5 times.
+   Pawn changes are automatically marked; F9 is optional. Allow transitions to settle.
+   F8 stops, F10 exports. Default capture auto-stops after about 20 seconds.
+   This is the sample-only baseline; keep F7 detached.
 3. Press F7; inspect which hooks actually attached in the UE4SS log. Repeat step
    2 to capture sample + selected hooks. Stop/export, then F7 detaches.
 4. Run the analyzer on both files; share the raw JSONL and UE4SS log excerpt.
@@ -62,7 +64,8 @@ the first runtime integration. F7 detach after export.
 .\DEPLOY.ps1 -ExtraHook @('/Script/Example.CameraController:ExampleSwitch') -CameraClass 'ExampleCameraManager' -ControllerClass 'ExamplePlayerController'
 ```
 
-The default profile tries a small number of generic Engine functions, retains
+The confirmed camera manager and controller are EndPlayerCameraManager and
+EndPlayerControllerBP_C. The default profile tries a small number of generic Engine functions, retains
 actual registration results in the capture header and tries sampled camera fields
 including camera cache POV location/rotation/FOV, current and pending view targets,
 blend time, controller pawn and control rotation. Camera manager lookup first tries
@@ -100,7 +103,7 @@ first as universally pre. Markers are manual human input, not exact game events.
 
 `unix_s` is coarse wall clock and `lua_clock_s` is the Lua platform-specific
 clock; no measured frame-exact or millisecond wall-time claim is made. Sequence
-and sample indices are the canonical order. Nominal polling is 100 ms, subject to
+and sample indices are the canonical order. Nominal polling defaults to 16 ms, subject to
 game-thread scheduling and workload; use a separately validated high-resolution
 clock in a later iteration before computing physical camera transition latency.
 
@@ -115,20 +118,24 @@ clock in a later iteration before computing physical camera transition latency.
   (usually but not necessarily on the game thread). Discovery and samples are
   explicitly game-thread scheduled. Arbitrary custom hooks are not guaranteed
   safe; add only reviewed game-thread functions.
-- Trace: max 6,000 events, 8 MiB encoded event bytes, 16 KiB individual event,
-  120 seconds coarse wall-clock duration; no background export. Stops at the
-  next poll after a limit is reached. Drop-new policy, footer counts attempted,
-  retained and dropped; an event larger than the per-event limit is dropped.
-  The footer/header are outside the event byte budget. New recording refuses to
-  overwrite unexported in-memory data.
-- Discovery: inspect at most 250,000 object callbacks, retain up to 350 objects,
-  100 classes and 100 direct properties/functions per class, 600 records and
-  4 MiB encoded events. UE4SS's ForEachUObject still traverses the whole array
-  even after our inspection budget is exhausted; F6 may briefly stall gameplay.
-  Parent metadata may be present but inherited members are not recursively dumped.
-- Sampling: one pending game-thread task; missing objects/fields are represented
-  explicitly. 10 Hz is a nominal initial diagnostic target, not a performance
-  guarantee. A Lua pcall cannot protect against native engine crashes.
+- Trace: max 6,000 buffered primitive events. Encoding is deferred to export;
+  8 MiB encoded event bytes and 16 KiB individual event limits are applied then.
+  Default duration 20 seconds (configurable 1–120, coarse wall clock).
+  Drop-new policy, footer counts attempted, retained and dropped. The footer and
+  header are outside the event byte budget. Unexported recordings are protected.
+- Discovery: targeted live camera and controller class chains, max 12 ancestors
+  per instance, 32 classes total and 160 visited members of each kind per class.
+  No global object-array iteration. Member iteration errors and availability
+  are recorded per owner. Named property and function probes are a partial
+  fallback, not exhaustive enumeration if APIs fail. Actual property values are
+  read only for known paths or enumerated scalar interpolation candidates.
+- Sampling: one pending game-thread task; object lookup once per capture,
+  per-sample shared-path caching, no remote structs retained across ticks.
+  Cached UObject wrappers are validity-checked and dropped at stop. Avoid
+  loading screens/world changes during recording. Poll count, skipped pending
+  ticks, maximum queue clock delta, resolution and sample clock cost are logged
+  in metadata. 16 ms (nominal 62.5 Hz) is not a frame-rate guarantee. Lua pcall
+  cannot protect against native engine crashes.
 - Files can contain runtime object names and gameplay traces. Review before
   sharing. Capture paths are external to the installed mod.
 
@@ -165,11 +172,40 @@ py -3 -m unittest discover -s tests -v
 Remove-Item Env:UNREALPROBE_TEST_CAPTURES
 ```
 Verified in the development environment with LuaTeX's Lua interpreter and Python
-unittest (including generated discovery, bounded and trace captures). Windows
+unittest (including targeted discovery, simulated native iterator failure,
+inheritance, deferred export, pawn changes, minimal-mode selection and empty mode). Windows
 deployment scripts are source-reviewed, not executed here; no game installation
 or Rebirth runtime was available in the development environment.
 
 See [UE4SS_API.md](UE4SS_API.md) for verified API/source references and caveats.
 
-## Low-overhead recording revision
-F8 defaults to minimal sampling (camera XYZ/yaw and controller pawn). Object lookup and identity resolution occur once at recording start; invalid cached objects are not searched again until the next recording. F11 cycles minimal, empty (scheduler only with hooks detached), full. Deploy with `-SampleMode empty` or `-IntervalMs 33` to change defaults. Trace events are buffered as primitive Lua tables (6,000 event cap); encoded byte and individual event limits are enforced at export, not during recording. Discovery retains its original encoded budget. Export metadata includes poll count and Lua clock cost, not validated wall-clock latency. Full mode may still be expensive. Restart after changing deployment.
+## Targeted camera investigation revision
+Runtime evidence from the supplied UE4SS.log (3.0.1 Beta c0a8d4c) and baseline
+capture: 301 polls / 617 events, no drops, 14 Pawn changes, 73 ms summed
+Lua clock sampling cost at 100 ms. Actual speed control has not been identified.
+The F6 stack trace was inside ForEachProperty within ForEachUObject; the exact
+upstream SHA exposes the member-iteration APIs. The new F6 never invokes a
+native member iterator inside an object-array iterator. It walks GetClass /
+GetSuperStruct from the two resolved objects, retries missing wrapper methods
+via exact StaticFindObject, and retains per-class errors and named fallback probes.
+This is a compatibility mitigation, not a claim of runtime success on that build.
+
+The transition mode samples camera XYZ/yaw, Pawn, cache timestamp, current/pending
+targets, pending target position, BlendTimeToGo and candidate BlendParams fields.
+Some paths may be absent/unreflected. After F6, up to eight actual reflected
+numeric/boolean properties per resolved class with interpolation-related names
+are included in subsequent transition/full captures in that session only.
+All are observational candidates, not confirmed tuning parameters.
+Automatic pawn-change markers include the prior/next pawn and sample index;
+an unresolved sample resets the comparison. No gameplay function is invoked.
+
+Default deploy: transition, 16 ms, 20 s. Override as needed:
+```powershell
+.\DEPLOY.ps1 -SampleMode minimal -IntervalMs 16 -DurationSeconds 15
+.\DEPLOY.ps1 -SampleMode empty -IntervalMs 16 -DurationSeconds 10
+.\DEPLOY.ps1 -SampleMode transition -IntervalMs 33 -DurationSeconds 20
+```
+F11 cycles transition -> minimal -> empty -> full -> transition. For empty-mode
+scheduler isolation leave hooks detached. F10 may also open the other installed
+ConsoleEnabler mod's console (observed in supplied log); F10 did export successfully.
+Stop/export before leaving battle. Restart after deployment.

@@ -49,14 +49,27 @@ class AnalysisTest(unittest.TestCase):
             self.skipTest("run mock_probe.lua and set UNREALPROBE_TEST_CAPTURES")
         root = Path(directory)
         d = summarize(next(root.glob("discovery_*.jsonl")))
-        self.assertEqual(d["class_count"], 1)
-        self.assertEqual(d["discovery"][0]["objects"], 1)
-        c = summarize(next(root.glob("capture_*.jsonl")))
+        self.assertEqual(d["class_count"], 3)
+        self.assertEqual(d["classes"]["Class /Script/End.EndPlayerCameraManager"]["super"], "Class /Script/Engine.PlayerCameraManager")
+        self.assertFalse(d["classes"]["BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C"]["properties_available"])
+        self.assertFalse(d["classes"]["BlueprintGeneratedClass /Game/Test.EndPlayerControllerBP_C"]["functions_available"])
+        self.assertEqual(len(d["interpolation_candidates"]), 2)
+        self.assertEqual(d["discovery"][0]["objects"], 2)
+        captures = [summarize(p) for p in root.glob("capture_*.jsonl")]
+        c = next(c for c in captures if c["metadata"]["sample_mode"] == "transition")
+        empty = next(c for c in captures if c["metadata"]["sample_mode"] == "empty")
+        self.assertNotIn("sample", empty["event_counts"])
+        self.assertEqual(next(r["data"]["reason"] for r in load_capture(empty["file"])[1] if r["kind"] == "recording_stop"), "duration_or_capacity")
+        self.assertEqual(c["metadata"]["sample_interval_ms"], 16)
+        self.assertEqual(len(c["pawn_switches"]), 1)
+        self.assertEqual(len([m for m in c["markers"] if m["data"]["label"] == "pawn_change"]), 1)
         self.assertEqual(c["event_counts"]["hook"], 2)
-        self.assertEqual(c["event_counts"]["marker"], 1)
-        self.assertEqual(c["samples"]["PlayerCameraManager: PlayerCameraManager /Game/Test.Camera"]["numeric"]
+        self.assertEqual(c["event_counts"]["marker"], 2)
+        self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]
                          ["CameraCachePrivate.POV.Location.X"]["max"], 10)
+        self.assertEqual(c["samples"]["EndPlayerCameraManager: EndPlayerCameraManager /Game/Test.Camera"]["numeric"]["SwitchInterpolationSpeed"]["max"], 9)
         self.assertEqual(load_capture(root / "bounded.jsonl")[2]["dropped"], 1)
+        self.assertEqual(load_capture(root / "deferred.jsonl")[2]["dropped"], 2)
 
 
 if __name__ == "__main__":

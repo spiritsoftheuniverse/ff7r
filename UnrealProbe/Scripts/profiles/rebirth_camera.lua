@@ -2,7 +2,7 @@
 -- Add exact loaded function paths from F6 output to local_config.lua.
 return {
     id='rebirth_battle_camera',
-    discovery_terms={'camera','battle','lockon','lock_on','target','party','playercontroller'},
+    interpolation_terms={'blend','interp','lerp','damp','smooth','speed','lag','transition','switch'},
     hooks={
         '/Script/Engine.PlayerController:SetViewTargetWithBlend',
         '/Script/Engine.PlayerController:ClientSetViewTarget',
@@ -10,7 +10,7 @@ return {
         '/Script/Engine.Controller:UnPossess',
     },
     samples={
-        {class='PlayerCameraManager', via={class='PlayerController', field='PlayerCameraManager'}, paths={
+        {class='EndPlayerCameraManager', fallback='PlayerCameraManager', via={class='EndPlayerControllerBP_C', fallback='PlayerController', field='PlayerCameraManager'}, paths={
             {'CameraCachePrivate','POV','Location','X'},
             {'CameraCachePrivate','POV','Location','Y'},
             {'CameraCachePrivate','POV','Location','Z'},
@@ -21,8 +21,11 @@ return {
             {'ViewTarget','Target'}, {'PendingViewTarget','Target'},
             {'ViewTarget','POV','Location','X'}, {'ViewTarget','POV','Location','Y'},
             {'ViewTarget','POV','Location','Z'}, {'BlendTimeToGo'},
+            {'PendingViewTarget','POV','Location','X'}, {'PendingViewTarget','POV','Location','Y'},
+            {'PendingViewTarget','POV','Location','Z'}, {'CameraCachePrivate','TimeStamp'},
+            {'BlendParams','BlendTime'}, {'BlendParams','BlendExp'}, {'BlendParams','BlendFunction'},
         }},
-        {class='PlayerController', paths={
+        {class='EndPlayerControllerBP_C', fallback='PlayerController', paths={
             {'Pawn'}, {'PlayerCameraManager'}, {'ControlRotation','Pitch'},
             {'ControlRotation','Yaw'}, {'ControlRotation','Roll'},
         }},
