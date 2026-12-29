@@ -1,6 +1,6 @@
 local json = require('probe.json')
 local M = {}
-function M.new(limit, max_bytes, max_event_bytes)
+function M.new(limit, max_bytes, max_event_bytes, deferred)
     local r = {limit=limit, max_bytes=max_bytes, max_event_bytes=max_event_bytes,
         lines={}, bytes=0, dropped=0, seq=0, active=false}
     function r:reset()
@@ -15,8 +15,12 @@ function M.new(limit, max_bytes, max_event_bytes)
             self.dropped = self.dropped + 1
             return false
         end
-        local ok, line = pcall(json.encode, {seq=self.seq, kind=kind,
-            unix_s=os.time(), lua_clock_s=os.clock(), data=data})
+        local event={seq=self.seq, kind=kind, unix_s=os.time(), lua_clock_s=os.clock(), data=data}
+        if deferred then
+            self.lines[#self.lines+1]=event
+            return true
+        end
+        local ok, line = pcall(json.encode, event)
         if not ok or #line > self.max_event_bytes or self.bytes + #line + 1 > self.max_bytes then
             self.dropped = self.dropped + 1
             return false
@@ -30,9 +34,16 @@ function M.new(limit, max_bytes, max_event_bytes)
         if not f then return nil, err end
         local ok, why = pcall(function()
             assert(f:write(json.encode({kind='header', schema=1, data=meta}), '\n'))
-            for _, line in ipairs(self.lines) do assert(f:write(line, '\n')) end
-            assert(f:write(json.encode({kind='footer', data={retained=#self.lines,
-                dropped=self.dropped, attempted=self.seq, bytes=self.bytes}}), '\n'))
+            local retained, bytes, dropped=0,0,self.dropped
+            for _, item in ipairs(self.lines) do
+                local good,line=true,item
+                if deferred then good,line=pcall(json.encode,item) end
+                if good and #line<=self.max_event_bytes and bytes+#line+1<=self.max_bytes then
+                    assert(f:write(line,'\n')); retained=retained+1; bytes=bytes+#line+1
+                else dropped=dropped+1 end
+            end
+            assert(f:write(json.encode({kind='footer', data={retained=retained,
+                dropped=dropped, attempted=self.seq, bytes=bytes}}), '\n'))
         end)
         local closed, closeerr = f:close()
         if not ok or not closed then return nil, why or closeerr end

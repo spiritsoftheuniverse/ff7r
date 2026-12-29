@@ -14,7 +14,11 @@ for _, api in ipairs({'RegisterKeyBind','ExecuteInGameThread','LoopAsync','ForEa
     end
 end
 local profile = require(config.profile or 'profiles.rebirth_camera')
-local interval = 100
+local interval = math.max(16, math.min(1000, tonumber(config.interval_ms) or 100))
+local mode = config.sample_mode or 'minimal'
+local cached = {}
+local perf = {polls=0, clock_s=0, max_clock_s=0}
+local minimal = {['CameraCachePrivate.POV.Location.X']=true,['CameraCachePrivate.POV.Location.Y']=true,['CameraCachePrivate.POV.Location.Z']=true,['CameraCachePrivate.POV.Rotation.Yaw']=true,['Pawn']=true}
 if config.sample_classes then
     for _, spec in ipairs(profile.samples) do
         local original = spec.class
@@ -25,7 +29,7 @@ if config.sample_classes then
         end
     end
 end
-local capture = Recorder.new(6000, 8*1024*1024, 16384)
+local capture = Recorder.new(6000, 8*1024*1024, 16384, true)
 local discovery = Recorder.new(600, 4*1024*1024, 65536)
 local marker, serial, pending, sample_index = 0, 0, false, 0
 local capture_hooks, started, generation, exported = array(), nil, 0, false
@@ -54,37 +58,53 @@ local function export(r, label, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
     return saved
 end
-local function sample()
-    sample_index=sample_index+1
-    local resolved = {}
+local function resolve()
+    cached={}
+    local resolved={}
     local function find(class)
-        if resolved[class] == nil then resolved[class] = R.safe(FindFirstOf, class) or false end
+        if resolved[class]==nil then resolved[class]=R.safe(FindFirstOf,class) or false end
         return resolved[class]
     end
-    for _, spec in ipairs(profile.samples) do
-        local obj, method
+    if mode=='empty' then return end
+    for _,spec in ipairs(profile.samples) do
+        local obj,method
         if spec.via then
-            obj=R.field(find(spec.via.class), spec.via.field)
+            obj=R.field(find(spec.via.class),spec.via.field)
             if R.valid(obj) then method=spec.via.class..'.'..spec.via.field end
         end
         if not method then obj=find(spec.class); method='FindFirstOf' end
-        local row = {requested_class=spec.class, object=R.name(obj), resolution=method,
-            sample_index=sample_index, fields={}, missing=array()}
-        if row.object then
-            for _, path in ipairs(spec.paths) do
-                local k = table.concat(path,'.')
-                local v = R.read(obj,path)
-                if v ~= nil then row.fields[k]=v
-                else row.missing[#row.missing+1]=k end
+        local paths={}
+        for _,path in ipairs(spec.paths) do
+            local k=table.concat(path,'.')
+            if mode=='full' or minimal[k] then paths[#paths+1]={key=k,path=path} end
+        end
+        cached[#cached+1]={class=spec.class,obj=obj,name=R.name(obj),method=method,paths=paths}
+    end
+end
+local function sample()
+    local t=os.clock()
+    sample_index=sample_index+1
+    for _,entry in ipairs(cached) do
+        local row={requested_class=entry.class,resolution=entry.method,sample_index=sample_index,fields={},missing=array()}
+        if entry.name and R.valid(entry.obj) then
+            row.object=entry.name
+            for _,p in ipairs(entry.paths) do
+                local v=R.read(entry.obj,p.path)
+                if v~=nil then row.fields[p.key]=v else row.missing[#row.missing+1]=p.key end
             end
         end
         emit('sample',row)
     end
+    local elapsed=os.clock()-t
+    perf.polls=perf.polls+1
+    perf.clock_s=perf.clock_s+elapsed
+    perf.max_clock_s=math.max(perf.max_clock_s,elapsed)
 end
 local function stop(reason)
     if not capture.active then return end
     emit('recording_stop',{reason=reason})
     capture.active=false
+    cached={}
     log('stopped: '..#capture.lines..' events, '..capture.dropped..' dropped; F10 exports')
 end
 local function bind(key, fn)
@@ -112,9 +132,15 @@ bind('F8', function()
     if capture.active then stop('manual'); return end
     if started and not exported then log('export previous capture with F10 before starting another'); return end
     generation=generation+1
+    resolve(); perf={polls=0,clock_s=0,max_clock_s=0}
     capture:reset(); marker=0; sample_index=0; started=os.time(); capture_hooks=tracer:list(); capture_hook_status=tracer.status; exported=false
     emit('recording_start',{hooks=capture_hooks, hook_status=capture_hook_status, interval_ms=interval})
     log('recording started')
+end)
+bind('F11', function()
+    if capture.active then log('stop recording before changing mode'); return end
+    mode=mode=='minimal' and 'empty' or mode=='empty' and 'full' or 'minimal'
+    log('sample mode: '..mode)
 end)
 bind('F9', function()
     if not capture.active then log('start recording first'); return end
@@ -123,7 +149,7 @@ end)
 bind('F10', function()
     if not started then log('no capture yet'); return end
     stop('export')
-    exported = export(capture,'capture',{mode='trace', started_unix_s=started, hooks=capture_hooks,
+    exported = export(capture,'capture',{mode='trace', sample_mode=mode, performance=perf, started_unix_s=started, hooks=capture_hooks,
         hook_status=capture_hook_status, sample_interval_ms=interval, max_events=capture.limit, max_bytes=capture.max_bytes})
 end)
 -- Compatibility scheduler for UE4SS 3.x / Rebirth builds; only one queued task.
@@ -142,4 +168,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false end
     return false
 end)
-log('ready: F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export')
+log('ready: F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle minimal/empty/full')

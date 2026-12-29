@@ -36,7 +36,7 @@ function cam:GetClass() return c end
 function cam:IsClass() return false end
 local pc=object('PlayerController /Game/Test.Controller',{PlayerCameraManager=cam})
 local keys, registered, loop, queue = {}, {}, nil, {}
-Key={F6='F6',F7='F7',F8='F8',F9='F9',F10='F10'}
+Key={F6='F6',F7='F7',F8='F8',F9='F9',F10='F10',F11='F11'}
 function RegisterKeyBind(k,cb) keys[k]=cb end
 function ExecuteInGameThread(cb) queue[#queue+1]=cb end
 local function flush()

@@ -170,3 +170,6 @@ deployment scripts are source-reviewed, not executed here; no game installation
 or Rebirth runtime was available in the development environment.
 
 See [UE4SS_API.md](UE4SS_API.md) for verified API/source references and caveats.
+
+## Low-overhead recording revision
+F8 defaults to minimal sampling (camera XYZ/yaw and controller pawn). Object lookup and identity resolution occur once at recording start; invalid cached objects are not searched again until the next recording. F11 cycles minimal, empty (scheduler only with hooks detached), full. Deploy with `-SampleMode empty` or `-IntervalMs 33` to change defaults. Trace events are buffered as primitive Lua tables (6,000 event cap); encoded byte and individual event limits are enforced at export, not during recording. Discovery retains its original encoded budget. Export metadata includes poll count and Lua clock cost, not validated wall-clock latency. Full mode may still be expensive. Restart after changing deployment.
