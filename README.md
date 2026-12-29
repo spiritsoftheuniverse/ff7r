@@ -484,7 +484,7 @@ writes, hooks, packaging, executable changes or save edits in this revision.
 No UE4SS redeployment is needed. Mock tests exercise PE bounds and RVA mapping,
 RIP candidates, registration pointers and a synthetic MSVC RTTI chain.
 
-## v12: fingerprint-pinned runtime CameraLeapTime trial
+## v13: fingerprint-pinned runtime CameraLeapTime trial
 
 This standalone Windows Python companion uses the v11 executable fingerprint and
 Iceman's native disassembly, not the earlier float cache or asset patch. It checks
@@ -492,7 +492,7 @@ the disk SHA-256, PE timestamp/layout, loaded module identity, and exact native
 instruction bytes (including the signed-byte load and downstream division).
 The ASLR-aware chain is `*(base+0x91D8580)`, then `+0x100` dereferenced,
 then `+0x28` dereferenced, then signed byte `+0x45`. The observed native scale
-is proportional to this byte; reducing 3 to 1 may accelerate camera travel, but
+is proportional to this byte; reducing 3 or 4 to 1 may accelerate camera travel, but
 actual leader-change settling time needs measurement.
 
 Launch the game, enter a stable battle (no loading or menus), and use 64-bit
@@ -505,17 +505,18 @@ $exe = "F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\
 $game = Get-Process | Where-Object { $_.Path -eq $exe }
 if (@($game).Count -ne 1) { throw "Expected exactly one running Rebirth process" }
 $gamePid = $game.Id
-$state = ".\captures\camera-leap-v12-$gamePid-$(Get-Date -Format yyyyMMdd-HHmmssfff).json"
+$state = ".\captures\camera-leap-v13-$gamePid-$(Get-Date -Format yyyyMMdd-HHmmssfff).json"
 New-Item -ItemType Directory -Force .\captures | Out-Null
 py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe
 ```
 
-The default is read-only. Only proceed if it reports `live_value: 3` and
-`eligible_for_trial: true`. F8 can capture a baseline; stop/finish the recorder
+The default is read-only. Only proceed if it reports `live_value: 4` (as
+observed in the v12 live inspection) and `eligible_for_trial: true`. If the
+verified live byte is 3 instead, explicitly use `--expected-original 3`. F8 can capture a baseline; stop/finish the recorder
 before applying. Explicit trial, then a second F8 capture:
 
 ```powershell
-py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe --apply 1 --state $state
+py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe --expected-original 4 --apply 1 --state $state
 ```
 
 Restore before leaving battle, saving, or changing camera settings:
@@ -525,10 +526,13 @@ py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe --restore --state
 py -3 .\tools\camera_leap_runtime.py --pid $gamePid --exe $exe
 ```
 
-The trial permits only 3-to-1; zero is rejected because the native calculation
-uses the result as a divisor. Restore permits only the matching process
-creation time, executable, module base, entire pointer chain, memory allocation
-and current byte (1, or already restored 3). A new journal is flushed before any
+The trial permits only 3-to-1 or 4-to-1 with an explicit expected original;
+zero is rejected because the native calculation uses the result as a divisor.
+The observed original is journaled before any write. Restore uses the journal
+original (3 or 4), not the asset default, and requires matching process creation
+time, executable, module base, entire pointer chain, memory allocation and
+current byte (1, or already restored to that original). Existing v12 journals
+are accepted only for original 3. Do not edit recovery journals. A new journal is flushed before any
 write; no overwrite or automatic retry. Keep the journal until restoration is
 confirmed. The tool checks committed private read/write memory and never changes
 page protections. No executable, PAK, UE4SS, or save files are directly edited.

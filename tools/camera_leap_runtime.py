@@ -1,4 +1,4 @@
-"""UnrealProbe v12: fingerprint-pinned, opt-in one-byte camera trial."""
+"""UnrealProbe v13: fingerprint-pinned, opt-in one-byte camera trial."""
 import argparse
 import ctypes
 import hashlib
@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 import sys
 
-from leader_vtables import pe_layout, require, windows_process
+from leader_vtables import CAMERA_ORIGINALS, CAMERA_TRIAL, pe_layout, require, windows_process
 
 SHA256 = "752807180c4ed919667ff0ec163046410187e873888dd75248e78aaa72e363dc"
 STAMP, SIZE, PREFERRED_BASE = 0x6A16CED2, 0x99D9000, 0x140000000
@@ -22,7 +22,8 @@ SIGNATURES = {
     0x10D1280: bytes.fromhex("e89b1b0000 c5a25ec8"),
     0xD4A9FD: bytes.fromhex("e81e843800"),
 }
-SCHEMA = "unrealprobe-camera-leap-v12"
+SCHEMA = "unrealprobe-camera-leap-v13"
+LEGACY_SCHEMA = "unrealprobe-camera-leap-v12"
 
 
 def disk_rva(data, rva, n):
@@ -96,34 +97,51 @@ def save_journal(path, record):
         os.fsync(f.fileno())
 
 
-def run(read, base, region, identity, validate, write, pid, exe, mode="inspect", state=None):
+def run(read, base, region, identity, validate, write, pid, exe, mode="inspect", state=None, *, expected_original=None):
+    if mode=="apply":
+        require(type(expected_original) is int and expected_original in CAMERA_ORIGINALS,
+                "explicit expected original 3 or 4 required")
+    else:
+        require(expected_original is None,"expected original is only for apply")
     def current():
         validate()
         return observe(read,base,region)
     owner={"pid":pid,"created_filetime":identity(),"exe":str(exe),
            "exe_sha256":SHA256,"module_base":base}
     chain, value=current()
-    original={"schema":SCHEMA,"process":owner,"location":chain,"original":3,"trial":1}
     if mode=="inspect":
         return {"status":"read_only","process":owner,"location":chain,"live_value":value,
-                "eligible_for_trial":value==3}
+                "eligible_for_trial":value in CAMERA_ORIGINALS}
     require(mode in ("apply","restore") and state is not None and write is not None,
             "explicit write mode and state required")
     if mode=="apply":
-        require(value==3, f"expected live original 3, got {value}")
-        save_journal(state,original)
-        before,after=3,1
+        require(value==expected_original, f"expected live original {expected_original}, got {value}")
+        original=value
+        save_journal(state,{"schema":SCHEMA,"process":owner,"location":chain,
+                            "original":original,"trial":CAMERA_TRIAL})
+        before,after=original,CAMERA_TRIAL
     else:
         with state.open("rb") as f:
             raw=f.read(16385)
         require(len(raw)<=16384,"oversized restoration journal")
-        require(json.loads(raw)==original,"restoration identity or chain mismatch")
-        require(value in (1,3),f"refusing to restore unexpected value {value}")
-        if value==3:
-            require(identity()==owner["created_filetime"] and current()==(chain,3),
+        journal=json.loads(raw)
+        require(isinstance(journal,dict),"invalid restoration journal")
+        schema=journal.get("schema")
+        original=journal.get("original")
+        require(type(original) is int and
+                ((schema==SCHEMA and original in CAMERA_ORIGINALS) or
+                 (schema==LEGACY_SCHEMA and original==3)),
+                "invalid restoration journal schema or original")
+        require(type(journal.get("trial")) is int and
+                journal=={"schema":schema,"process":owner,"location":chain,
+                          "original":original,"trial":CAMERA_TRIAL},
+                "restoration identity or chain mismatch")
+        require(value in (CAMERA_TRIAL,original),f"refusing to restore unexpected value {value}")
+        if value==original:
+            require(identity()==owner["created_filetime"] and current()==(chain,original),
                     "process, pointer chain or value changed during restoration check")
-            return {"status":"already_restored","live_value":3,"state":str(state)}
-        before,after=1,3
+            return {"status":"already_restored","live_value":original,"state":str(state)}
+        before,after=CAMERA_TRIAL,original
     # Journal creation and parsing may take time. Revalidate the native bytes,
     # process and all pointers, allocation and value immediately before write.
     require(identity()==owner["created_filetime"] and current()==(chain,before),
@@ -140,12 +158,16 @@ def parse(argv=None):
     p.add_argument("--pid",type=int,required=True)
     p.add_argument("--exe",type=Path,required=True)
     g=p.add_mutually_exclusive_group()
-    g.add_argument("--apply",type=int,choices=[1],help="explicit 3-to-1 trial only")
-    g.add_argument("--restore",action="store_true",help="restore original 3 in same process")
+    g.add_argument("--apply",type=int,choices=[CAMERA_TRIAL],help="explicit 3-to-1 or 4-to-1 trial only")
+    g.add_argument("--restore",action="store_true",help="restore recorded original in same process")
+    p.add_argument("--expected-original",type=int,choices=CAMERA_ORIGINALS,
+                   help="required with --apply 1; must match the live byte")
     p.add_argument("--state",type=Path,help="new recovery journal for apply; existing for restore")
     a=p.parse_args(argv)
     if bool(a.apply or a.restore)!=bool(a.state):
         p.error("--state is required only with --apply 1 or --restore")
+    if (a.apply is not None)!=(a.expected_original is not None):
+        p.error("--expected-original 3 or 4 is required only with --apply 1")
     if a.pid<=0:
         p.error("PID must be positive")
     return a
@@ -164,7 +186,7 @@ def main():
             a.pid,exe,camera_access=True,writable=mode!="inspect")
         try:
             result=run(read,base,region,identity,lambda:verify_live(read,base,size,layout),
-                       write,a.pid,exe,mode,a.state)
+                       write,a.pid,exe,mode,a.state,expected_original=a.expected_original)
             print(json.dumps(result,indent=2))
         finally:
             close()

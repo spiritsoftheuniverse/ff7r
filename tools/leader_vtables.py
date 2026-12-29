@@ -14,6 +14,9 @@ import time
 
 CLASSES = {"EndLeaderChangeCameraModule", "EndSimpleLeaderChangeCameraModule"}
 MAX_ROWS = 192  # 12 scans * 2 classes * 8 instances
+CAMERA_ORIGINALS = (3, 4)
+CAMERA_TRIAL = 1
+CAMERA_WRITE_BYTES = tuple(bytes([v]) for v in (CAMERA_TRIAL, *CAMERA_ORIGINALS))
 
 
 def require(ok, reason):
@@ -114,7 +117,7 @@ def watch_files(capture_dir, existing, read, base, sections, deadline, emit):
 
 
 def windows_process(pid, exe, *, camera_access=False, writable=False):
-    """Default legacy reader; opt-in extended handle for the v12 camera tool."""
+    """Default legacy reader; opt-in extended handle for the v13 camera tool."""
     require(not writable or camera_access, "write access requires camera backend")
     from ctypes import wintypes as W
     k=C.WinDLL("kernel32",use_last_error=True)
@@ -186,7 +189,7 @@ def windows_process(pid, exe, *, camera_access=False, writable=False):
         if writable:
             wpm=bind("WriteProcessMemory",W.BOOL,W.HANDLE,C.c_void_p,C.c_void_p,C.c_size_t,C.POINTER(C.c_size_t))
             def write(at, value):
-                require(value in (b"\x01",b"\x03"),"only camera trial bytes allowed")
+                require(value in CAMERA_WRITE_BYTES,"only camera trial bytes allowed")
                 private_region(at)
                 data=C.create_string_buffer(value); got=C.c_size_t()
                 require(wpm(handle,at,data,1,C.byref(got)) and got.value==1,
