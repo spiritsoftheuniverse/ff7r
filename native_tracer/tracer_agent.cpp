@@ -25,6 +25,39 @@
 #define CTL_CONFIG_CHARS 512
 #define CTL_OFF_ERROR 1040
 #define CTL_ERROR_CHARS 256
+/* Temporal experiment handshake (opt-in via allow_experiment=1). */
+#define CTL_OFF_LIVE_STRUCT 1280
+#define CTL_OFF_LIVE_QPC 1288
+#define CTL_OFF_LIVE_SEQ 1296
+#define CTL_OFF_LIVE_MODULE 1304
+#define CTL_OFF_LIVE_DURATION 1312
+#define CTL_OFF_LIVE_REMAINING 1316
+#define CTL_OFF_LIVE_PROGRESS 1320
+#define CTL_OFF_LIVE_ALPHA 1324
+#define CTL_OFF_CMD_SEQ 1328
+#define CTL_OFF_CMD_KIND 1332
+#define CTL_OFF_CMD_MODULE 1336
+#define CTL_OFF_CMD_VTABLE 1344
+#define CTL_OFF_CMD_ORIG_DURATION 1352
+#define CTL_OFF_CMD_SCALED_DURATION 1356
+#define CTL_OFF_ACK_SEQ 1360
+#define CTL_OFF_ACK_STATUS 1364
+#define CTL_OFF_EXP_ALLOWED 1368
+#define CTL_OFF_EXP_ACTIVE 1372
+#define EXP_KIND_APPLY 1u
+#define EXP_KIND_RESTORE 2u
+#define EXP_STATUS_OK 1u
+#define EXP_STATUS_REJECTED 2u
+#define EXP_STRUCT_TO_MODULE 0x218u
+#define EXP_MODULE_DURATION 0x18u
+#define EXP_MODULE_REMAINING 0x24u
+#define EXP_MODULE_PROGRESS 0x1cu
+#define EXP_MODULE_ALPHA 0x40u
+#define EXP_VTABLE_ALPHA_SLOT 0x40u
+#define EXP_VTABLE_UPDATE_SLOT 0x28u
+#define EXP_ALPHA_GETTER_RVA 0x195d450u
+#define EXP_MODULE_UPDATE_RVA 0xd51a1cu
+#define EXP_MODULE_UPDATE_WRAPPER_RVA 0x18a148cu
 #define STATUS_IDLE 0
 #define STATUS_RUNNING 1
 #define STATUS_STOPPED 2
@@ -48,6 +81,7 @@
 #define CLOCK_VERSION 1u
 #define CLOCK_FILE_SIZE 64u
 
+extern "C" int _fltused = 1;
 extern "C" {
 extern uint64_t g_tracer_continuations[MAX_PROBES];
 void tracer_record(uint32_t id, void* frame);
@@ -171,6 +205,13 @@ static char g_cfg_text[65536];
 static HANDLE g_ctl_handle = 0;
 static uint8_t* g_ctl_view = 0;
 static int g_init_error = 0;
+static int g_experiment_allowed = 0;
+static int g_exp_active = 0;
+static uint32_t g_exp_orig_duration_bits = 0;
+static uint32_t g_exp_scaled_duration_bits = 0;
+static uint64_t g_exp_module = 0;
+static uint64_t g_exp_vtable = 0;
+static uint32_t g_cmd_seq_seen = 0;
 
 /* ------------------------------------------------------------------ */
 /* Minimal string/number helpers (no CRT dependency required).        */
@@ -423,6 +464,166 @@ static void store_pre_locked(const TraceEvent* src) {
     }
 }
 
+static int range_writable(uint64_t addr, uint32_t len) {
+    if (len == 0 || addr < 0x10000ULL || addr > 0x7fffffffffffULL) return 0;
+    uint64_t end = addr + (uint64_t)len;
+    if (end < addr) return 0;
+    uint64_t cur = addr;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)(uintptr_t)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        DWORD p = mbi.Protect;
+        if (p & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+        if (!(p & (PAGE_READWRITE | PAGE_WRITECOPY |
+                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return 0;
+        uint64_t region_end = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+        if (region_end <= cur) return 0;
+        cur = region_end < end ? region_end : end;
+    }
+    return 1;
+}
+static int exp_read_u32(uint64_t addr, uint32_t* out) {
+    return safe_read_bytes(addr, out, 4);
+}
+static int exp_read_u64(uint64_t addr, uint64_t* out) {
+    return safe_read_bytes(addr, out, 8);
+}
+static int exp_write_u32(uint64_t addr, uint32_t value) {
+    if (!range_writable(addr, 4)) return 0;
+    *(volatile uint32_t*)(uintptr_t)addr = value;
+    return 1;
+}
+static int exp_bit_to_float(uint32_t bits, float* out) {
+    *out = *(float*)&bits;
+    return (*out > 0.0f && *out < 100000.0f);
+}
+static int exp_validate_module(uint64_t state_ptr, uint64_t expected_module,
+                               uint64_t expected_vtable, uint64_t base, uint64_t* module_out) {
+    if (state_ptr < EXP_STRUCT_TO_MODULE + 0x10000ULL) return 0;
+    uint64_t module = state_ptr - EXP_STRUCT_TO_MODULE;
+    if (expected_module && module != expected_module) return 0;
+    uint64_t vtable = 0;
+    if (!exp_read_u64(module, &vtable) || vtable != expected_vtable) return 0;
+    if (vtable < base || vtable + 0x48 >= base + 0x800000000000ULL) return 0;
+    uint64_t getter = 0;
+    if (!exp_read_u64(vtable + EXP_VTABLE_ALPHA_SLOT, &getter)) return 0;
+    if (getter != base + EXP_ALPHA_GETTER_RVA) return 0;
+    if (module_out) *module_out = module;
+    return 1;
+}
+static void exp_publish(uint64_t state_ptr, uint64_t qpc, uint64_t base) {
+    if (!g_ctl_view) return;
+    uint64_t seq = *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_SEQ);
+    *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_SEQ) = (seq + 1ULL) | 1ULL;
+    MemoryBarrier();
+    *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_STRUCT) = state_ptr;
+    *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_QPC) = qpc;
+    uint64_t module = 0, vtable = 0;
+    uint32_t dur = 0, rem = 0, prog = 0, alpha = 0;
+    if (state_ptr >= EXP_STRUCT_TO_MODULE + 0x10000ULL) {
+        module = state_ptr - EXP_STRUCT_TO_MODULE;
+        if (exp_read_u64(module, &vtable) &&
+            exp_validate_module(state_ptr, 0, vtable, base, 0)) {
+            exp_read_u32(module + EXP_MODULE_DURATION, &dur);
+            exp_read_u32(module + EXP_MODULE_REMAINING, &rem);
+            exp_read_u32(module + EXP_MODULE_PROGRESS, &prog);
+            exp_read_u32(module + EXP_MODULE_ALPHA, &alpha);
+        } else {
+            module = 0; vtable = 0;
+        }
+    }
+    *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_MODULE) = module;
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_LIVE_DURATION) = dur;
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_LIVE_REMAINING) = rem;
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_LIVE_PROGRESS) = prog;
+    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_LIVE_ALPHA) = alpha;
+    MemoryBarrier();
+    *(volatile uint64_t*)(g_ctl_view + CTL_OFF_LIVE_SEQ) = (seq + 2ULL) & ~1ULL;
+}
+static void exp_service(uint64_t state_ptr, uint64_t qpc, uint64_t base) {
+    if (!g_experiment_allowed || !g_ctl_view) return;
+    uint32_t cmd = *(volatile uint32_t*)(g_ctl_view + CTL_OFF_CMD_SEQ);
+    if (cmd != g_cmd_seq_seen) {
+        uint32_t kind = *(volatile uint32_t*)(g_ctl_view + CTL_OFF_CMD_KIND);
+        uint64_t mod_req = *(volatile uint64_t*)(g_ctl_view + CTL_OFF_CMD_MODULE);
+        uint64_t vt_req = *(volatile uint64_t*)(g_ctl_view + CTL_OFF_CMD_VTABLE);
+        uint32_t orig_bits = *(volatile uint32_t*)(g_ctl_view + CTL_OFF_CMD_ORIG_DURATION);
+        uint32_t scaled_bits = *(volatile uint32_t*)(g_ctl_view + CTL_OFF_CMD_SCALED_DURATION);
+        uint32_t status = EXP_STATUS_REJECTED;
+        uint64_t module = 0;
+        if (exp_validate_module(state_ptr, mod_req, vt_req, base, &module)) {
+            if (kind == EXP_KIND_APPLY) {
+                float orig = 0.0f, scaled = 0.0f;
+                if (exp_bit_to_float(orig_bits, &orig) &&
+                    exp_bit_to_float(scaled_bits, &scaled) && scaled < orig) {
+                    g_exp_orig_duration_bits = orig_bits;
+                    g_exp_scaled_duration_bits = scaled_bits;
+                    g_exp_module = module;
+                    g_exp_vtable = vt_req;
+                    g_exp_active = 1;
+                    *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ACTIVE) = 1;
+                    /* Apply immediately at this verified probe boundary. */
+                    uint32_t prog_bits = 0;
+                    if (!exp_read_u32(module + EXP_MODULE_PROGRESS, &prog_bits)) prog_bits = 0;
+                    float prog = *(float*)&prog_bits;
+                    if (!(prog >= 0.0f && prog <= 1.0f)) prog = 0.0f;
+                    uint32_t rem_bits = 0;
+                    float rem = (1.0f - prog) * scaled;
+                    memcpy(&rem_bits, &rem, 4);
+                    if (exp_write_u32(module + EXP_MODULE_DURATION, scaled_bits) &&
+                        exp_write_u32(module + EXP_MODULE_REMAINING, rem_bits))
+                        status = EXP_STATUS_OK;
+                    else {
+                        g_exp_active = 0;
+                        status = EXP_STATUS_REJECTED;
+                    }
+                }
+            } else if (kind == EXP_KIND_RESTORE) {
+                float orig = 0.0f;
+                if (exp_bit_to_float(orig_bits, &orig)) {
+                    uint32_t prog_bits = 0;
+                    if (!exp_read_u32(module + EXP_MODULE_PROGRESS, &prog_bits)) prog_bits = 0;
+                    float prog = *(float*)&prog_bits;
+                    if (!(prog >= 0.0f && prog <= 1.0f)) prog = 0.0f;
+                    float rem = (1.0f - prog) * orig;
+                    uint32_t rem_bits = 0;
+                    memcpy(&rem_bits, &rem, 4);
+                    if (exp_write_u32(module + EXP_MODULE_DURATION, orig_bits) &&
+                        exp_write_u32(module + EXP_MODULE_REMAINING, rem_bits)) {
+                        g_exp_active = 0;
+                        *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ACTIVE) = 0;
+                        status = EXP_STATUS_OK;
+                    }
+                }
+            }
+        }
+        g_cmd_seq_seen = cmd;
+        *(volatile uint32_t*)(g_ctl_view + CTL_OFF_ACK_STATUS) = status;
+        MemoryBarrier();
+        *(volatile uint32_t*)(g_ctl_view + CTL_OFF_ACK_SEQ) = cmd;
+    }
+    if (g_exp_active) {
+        uint64_t module = 0;
+        if (exp_validate_module(state_ptr, g_exp_module, g_exp_vtable, base, &module)) {
+            uint8_t flag = 1;
+            if (safe_read_bytes(state_ptr + 0x90, &flag, 1) && flag == 0) {
+                uint32_t prog_bits = 0;
+                if (!exp_read_u32(module + EXP_MODULE_PROGRESS, &prog_bits)) prog_bits = 0;
+                float prog = *(float*)&prog_bits;
+                if (!(prog >= 0.0f && prog <= 1.0f)) prog = 0.0f;
+                float scaled = *(float*)&g_exp_scaled_duration_bits;
+                float rem = (1.0f - prog) * scaled;
+                uint32_t rem_bits = 0;
+                memcpy(&rem_bits, &rem, 4);
+                exp_write_u32(module + EXP_MODULE_DURATION, g_exp_scaled_duration_bits);
+                exp_write_u32(module + EXP_MODULE_REMAINING, rem_bits);
+            }
+        }
+    }
+    (void)qpc;
+}
+
 extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     if (!g_active || id >= g_probe_count || !g_events) return;
     LARGE_INTEGER qpc;
@@ -492,6 +693,12 @@ extern "C" void tracer_record(uint32_t id, void* frame_ptr) {
     }
     ev.inv_id = inv_id;
     ev.struct_ptr = state_ptr;
+
+    if (g_experiment_allowed) {
+        uint64_t image_base = (uint64_t)(uintptr_t)GetModuleHandleW(NULL);
+        exp_service(state_ptr, ev.qpc, image_base);
+        exp_publish(state_ptr, ev.qpc, image_base);
+    }
 
     if (flags & PF_SNAPSHOT) {
         uint32_t n = pc->snap_len;
@@ -625,6 +832,7 @@ static int load_config(void) {
 
     g_probe_count = 0; g_capacity = 32768; g_out_path[0] = 0; g_sha256[0] = 0;
     g_profile[0] = 0; g_clock_path[0] = 0; g_pre_trigger = 0; g_has_trigger_probe = 0;
+    g_experiment_allowed = 0;
     char* p = g_cfg_text;
     while (*p) {
         char* line = p;
@@ -649,6 +857,9 @@ static int load_config(void) {
                 if (cap > MAX_EVENTS) cap = MAX_EVENTS;
                 g_capacity = cap;
             }
+        } else if (zstartswith(line, "allow_experiment=")) {
+            uint32_t allowed = 0;
+            if (parse_dec_u32(line + 17, &allowed)) g_experiment_allowed = allowed ? 1 : 0;
         } else if (zstartswith(line, "pre_trigger=")) {
             uint32_t pre = 0;
             if (parse_dec_u32(line + 12, &pre)) {
@@ -855,6 +1066,14 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStart(void* unused) {
     }
     if (g_active) { set_error("already running"); return 1; }
     if (!load_config()) { set_error("config load/parse failed"); return 2; }
+    g_exp_active = 0; g_exp_module = 0; g_exp_vtable = 0;
+    g_exp_orig_duration_bits = 0; g_exp_scaled_duration_bits = 0; g_cmd_seq_seen = 0;
+    if (g_ctl_view) {
+        for (uint32_t z = CTL_OFF_LIVE_STRUCT; z < CTL_OFF_EXP_ACTIVE + 4; z++)
+            g_ctl_view[z] = 0;
+        *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ALLOWED) =
+            g_experiment_allowed ? 1u : 0u;
+    }
     if (g_events) { VirtualFree(g_events, 0, MEM_RELEASE); g_events = 0; }
     g_count = 0; g_dropped = 0; g_attempted = 0; g_thread_count = 0; g_thread_overflow = 0;
     for (uint32_t i = 0; i < MAX_PROBES; i++) { g_probe_total[i] = 0; g_patched[i] = 0; }
@@ -1024,6 +1243,26 @@ extern "C" __declspec(dllexport) uint32_t __stdcall TracerStopAndWrite(void* unu
     (void)unused;
     if (!g_active) { set_error("not running"); return 1; }
     InterlockedExchange((volatile LONG*)&g_active, 0);
+    if (g_experiment_allowed && g_exp_active && g_exp_module) {
+        uint64_t base = (uint64_t)(uintptr_t)GetModuleHandleW(NULL);
+        uint64_t module = 0;
+        if (exp_validate_module(g_exp_module + EXP_STRUCT_TO_MODULE, g_exp_module,
+                                g_exp_vtable, base, &module)) {
+            uint32_t prog_bits = 0;
+            if (!exp_read_u32(module + EXP_MODULE_PROGRESS, &prog_bits)) prog_bits = 0;
+            float prog = *(float*)&prog_bits;
+            if (!(prog >= 0.0f && prog <= 1.0f)) prog = 0.0f;
+            float orig = 0.0f;
+            memcpy(&orig, &g_exp_orig_duration_bits, 4);
+            float rem = (1.0f - prog) * orig;
+            uint32_t rem_bits = 0;
+            memcpy(&rem_bits, &rem, 4);
+            exp_write_u32(module + EXP_MODULE_DURATION, g_exp_orig_duration_bits);
+            exp_write_u32(module + EXP_MODULE_REMAINING, rem_bits);
+        }
+        g_exp_active = 0;
+        if (g_ctl_view) *(volatile uint32_t*)(g_ctl_view + CTL_OFF_EXP_ACTIVE) = 0;
+    }
     restore_all();
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);

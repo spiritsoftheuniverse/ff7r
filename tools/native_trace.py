@@ -525,15 +525,16 @@ def read_ctl(view):
 
 
 def write_config(path, out_path, capacity, probes, *, profile="phase_a", clock_path=None,
-                 pre_trigger=0):
+                 pre_trigger=0, allow_experiment=False):
     lines = [f"output={Path(out_path).resolve()}", f"sha256={SHA256}",
              f"capacity={capacity}", f"profile={profile}", f"pre_trigger={int(pre_trigger)}"]
+    if allow_experiment:
+        lines.append("allow_experiment=1")
     if clock_path:
         lines.append(f"clock_path={Path(clock_path).resolve()}")
     for spec in probes:
         lines.append("probe={name}|{kind}|0x{rva:x}|{steal_len}|0x{target_rva:x}|{expected}|{flags}|{snap_off}|{snap_len}".format(
-            flags=spec.get("flags", 0), snap_off=spec.get("snap_off", 0),
-            snap_len=spec.get("snap_len", 0), **spec))
+            **{"flags": 0, "snap_off": 0, "snap_len": 0, **spec}))
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -552,6 +553,8 @@ def parse_config(path):
             cfg["capacity"] = int(line[9:])
         elif line.startswith("pre_trigger="):
             cfg["pre_trigger"] = int(line[12:])
+        elif line.startswith("allow_experiment="):
+            cfg["allow_experiment"] = int(line[17:])
         elif line.startswith("probe="):
             parts = line[6:].split("|")
             if len(parts) in (6, 9):
@@ -627,7 +630,8 @@ def cmd_start(a):
         pre_trigger = 128 if a.profile == "phase_b_input" else 0
     pre_trigger = max(0, min(4096, int(pre_trigger)))
     write_config(cfg_path, out_path, capacity, specs, profile=a.profile,
-                 clock_path=clock_path, pre_trigger=pre_trigger)
+                 clock_path=clock_path, pre_trigger=pre_trigger,
+                 allow_experiment=bool(a.allow_experiment))
     with Target(a.pid, a.exe) as t:
         disk_pe = PE(Path(a.exe).read_bytes())
         t.verify_live(disk_pe, specs)
@@ -741,6 +745,8 @@ def parse(argv=None):
     s.add_argument("--clock-path", type=Path, default=None)
     s.add_argument("--pre-trigger", type=int, default=None,
                    help="pre-trigger ring event count (default 128 for phase_b_input, else 0)")
+    s.add_argument("--allow-experiment", action="store_true",
+                   help="opt in to the guarded temporal-speed experiment handshake")
     s.set_defaults(func=cmd_start)
     st = sub.add_parser("stop", help="restore all patched bytes and write the JSONL trace")
     st.add_argument("--pid", type=int, required=True)

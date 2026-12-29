@@ -157,8 +157,8 @@ Snapshot details:
   - verifies shared clock file updates and seqlock parsing;
   - verifies target checksum/exit 0 (register preservation) and exact byte
     restoration of every patched site.
-- **No Phase B combat capture was run in this environment**; live counts for
-  the Phase B probes remain to be collected with the commands below.
+- Phase B camera-only/input captures were collected on the live game; current
+  results and the temporal-speed experiment workflow are documented below.
 
 ## Exact local commands
 
@@ -300,16 +300,102 @@ Pre-trigger ring:
 establish whether it reliably distinguishes manual combat switching from
 automatic leader reassignment.
 
-## Open questions / next target
+## Phase B live capture results (camera-only profile)
 
-- Live Phase B capture must establish whether `0x1384A40` executes
-  continuously during the camera transition and how often each consumer hit
-  occurs relative to pawn-change markers.
-- The exact downstream meaning of the two output vectors (`[rbx+0x30]` and
-  `[rbx+0x84..0x8C]`) and the transition activation/termination predicates
-  beyond `+0x90`, `+0xAC`, `+0xAD`, `+0xAE` needs the paired before/after
-  snapshots from a switching capture.
-- Once paired snapshots establish the transition-specific state and consumer
-  chain, a minimal reversible runtime modification can be chosen without
-  affecting ordinary camera movement, lock-on, abilities, exploration or
-  collision.
+The Phase B camera-only capture (PID 91212 baseline input run and PID 92904
+camera-only run) confirmed the structure and coefficients:
+
+- 7,328 native events, zero drops, 1,208 `0x1384A40` camera invocations,
+  40 paired transition initializations, stable state pointer throughout.
+- `+0x98 = 300.0f`, `+0x9C = 0.25f`, `+0xA4 = -10.0f`, `+0xA8 = -0.02f`.
+- `+0x94 = min(distance * 0.25f, 300.0f)` (139.1545..300.0 range; 33/40 hit cap).
+- `+0xA0 = max(distance * -0.02f, -10.0f) = -10.0f` in all 40 observed inits.
+- Camera-only capture mean transition estimate: ~700 ms across 40 inits.
+
+## Static analysis: spatial trajectory vs temporal duration
+
+Verified by `tools/camera_transition_static.py` against the pinned executable:
+
+- `0x1384A40` receives progress `alpha` in `xmm7` from stack argument
+  `[rbp+0x70]` (same value as module `+0x40` returned by vtable+0x40 getter
+  `0x195D450`: `vmovss xmm0,[rcx+0x40]; ret`).
+- `alpha >= 1.0` takes the snap branch at `0x1384EBE` and the caller clears
+  the transition flag (`module+0x218+0x90` and `+0x2c4`) at `0xD51048..0xD5105C`.
+- `w(alpha) = 0.5 + 0.5*sin(2*pi*alpha - pi/2) = 0.5*(1 - cos(2*pi*alpha))`
+  (`0x1384B05..0x1384B35`). It is zero at `alpha=0` and `alpha=1`, peaking at
+  `alpha=0.5`. It is a mid-transition arc weight, not progress.
+- `+0x94` contributes only `w(alpha) * [+0x94]` to camera position Z
+  (`0x1384C9D..0x1384CAE`); `+0xA0` contributes only
+  `w(alpha) * [+0xA0]` to the orientation/vector output (`0x1384E3B..0x1384E53`).
+- Therefore `+0x94`/`+0xA0` are spatial trajectory shape offsets, not velocity,
+  acceleration, duration, or rate. Scaling them would change framing/trajectory
+  and is explicitly **not** done.
+- Coefficients source: `0xD4AD88` copies config object fields
+  `+0x10,+0x14,+0x18,+0x1c` into state `+0x98,+0x9C,+0xA4,+0xA8`. The config
+  object is resolved through global `0x9180A50` / `0x141436798`.
+
+### Actual temporal parameter
+
+- Module interpolation object at `module+0x10`:
+  - `+0x08` = `module+0x18`: **duration in seconds**
+  - `+0x0c` = `module+0x1c`: normalized progress
+  - `+0x14` = `module+0x24`: remaining seconds
+  - `+0x18` = `module+0x28`: current value copied to `module+0x40` (alpha)
+  - `+0x1c`/`+0x20` = `module+0x2c`/`module+0x30`: start/end values
+  - `+0x24` byte = `module+0x34`: easing curve id
+- `0xD53780` advances:
+  `progress += delta * (1 - progress) / remaining; remaining -= delta`.
+- `0xCA2D70` initializes `remaining = (1 - progress) * duration`.
+- `0xD51A1C` calls `0xD53780`, evaluates the curve via `0x147AE38`, copies
+  `module+0x28` to `module+0x40`; `0xD51BD8` compares current vs target for
+  completion.
+- `0xD49C28` copies the duration from the runtime module list entry
+  (`[module+0x50]+0x6e0`, index `0x17`, field `+0x24`) into `module+0x18`.
+- **Experiment target:** live `module+0x18` duration and matching
+  `module+0x24` remaining pair, resolved dynamically from the verified native
+  probe context. Smaller duration (e.g. speed 2x => duration/2) accelerates
+  convergence without changing the spatial curve shape or other camera modes.
+
+## Reversible temporal-speed experiment
+
+- Guarded runtime tool: `tools/camera_transition_speed_runtime.py`.
+- Tracer opt-in: `native_trace.py start --allow-experiment` (config
+  `allow_experiment=1`). The tracer publishes live module/duration/progress
+  telemetry and performs pair writes only at the existing
+  `transition_func_entry` probe boundary on the game thread. No new probes,
+  no external memory writes.
+- Journal: each `--apply` writes a new persistent JSON journal (fsync, never
+  overwritten) with process identity, module base, module/vtable, original
+  duration/remaining/progress bits and trial speed. Restore reads that journal
+  and verifies identity/module before the boundary write.
+- Per-trial command sequence (replace `<PID>` with the running game PID):
+```powershell
+cd F:\dev\ff7r
+$exe = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe'
+$gamePid = (Get-Process | Where-Object { $_.Path -eq $exe }).Id
+# 1) Synchronized baseline (Phase B camera-only + UnrealProbe F8/F10 capture)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 -Profile phase_b -Scenario switching -DurationSeconds 45
+# 2) Trial window with opt-in experiment handshake (start this, then in a second PowerShell during RECORDING apply; then switch characters)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_native_capture.ps1 -Profile phase_b -Scenario switching -DurationSeconds 45 -AllowExperiment
+# Second PowerShell, during RECORDING (2x first; scaled duration = original/2):
+py -3 .\tools\camera_transition_speed_runtime.py --pid $gamePid --exe $exe --apply --speed 2 --state .\captures\transition_2x_$gamePid.json
+# Perform repeated equivalent character switches; then restore at the probe boundary:
+py -3 .\tools\camera_transition_speed_runtime.py --pid $gamePid --exe $exe --restore --state .\captures\transition_2x_$gamePid.json
+# Read-only check (also verifies live module/vtable/telemetry):
+py -3 .\tools\camera_transition_speed_runtime.py --pid $gamePid --exe $exe
+```
+- Only escalate to 4x (or 0.5x comparison) if 2x is safe and still needs more
+  convergence speed. Never leave a trial journal unrestored; stop tracer only
+  after `--restore` succeeds. Do not change `CameraLeapTime`; do not repack
+  assets.
+- Static verification: `py -3 tools\camera_transition_static.py --exe $exe --out .\captures\transition_static.json`.
+- Metrics analysis (native trace + UnrealProbe capture):
+```powershell
+py -3 .\tools\analyze_transition_experiment.py --trace .\captures\native_switching_<PID>_<STAMP>.jsonl --capture .\captures\capture_<STAMP>.jsonl --out .\captures\transition_metrics.json
+```
+  Reports per-transition `duration_estimate_ms`, alpha trajectory, and per
+  pawn-change camera `settling_ms`, `overshoot_ratio`, `camera_distance` and
+  sampled camera trajectory for comparing equivalent switches.
+- No gameplay/cinematic/CameraLeapTime/asset changes are included. Live trial
+  results must be captured on the running game; local tests validate static
+  facts, config/journal/command guards, tracer build and hook restoration.

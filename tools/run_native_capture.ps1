@@ -8,6 +8,7 @@ param(
     [ValidateRange(0, 30)][int]$CountdownSeconds = 5,
     [ValidateRange(256, 65536)][int]$Capacity = 32768,
     [ValidateSet('phase_a', 'phase_b', 'phase_b_input')][string]$Profile = 'phase_b_input',
+    [switch]$AllowExperiment,
     [switch]$SkipCameraLeapCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -66,7 +67,9 @@ for ($i = $CountdownSeconds; $i -gt 0; $i--) {
     Start-Sleep -Seconds 1
 }
 Write-Host "Starting: $out"
-& py -3 $tool start --pid $gamePid --exe $Exe --out $out --capacity $Capacity --profile $Profile
+$startArgs = @('--pid', $gamePid, '--exe', $Exe, '--out', $out, '--capacity', $Capacity, '--profile', $Profile)
+if ($AllowExperiment.IsPresent) { $startArgs += '--allow-experiment' }
+& py -3 $tool start @startArgs
 if ($LASTEXITCODE -ne 0) { throw 'native tracer start failed' }
 Write-Host "RECORDING ($DurationSeconds s). Perform the scenario now."
 Start-Sleep -Seconds $DurationSeconds

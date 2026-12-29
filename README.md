@@ -557,6 +557,16 @@ movement) and the analysis command. No gameplay parameter is changed by the
 tracer; every patched byte is restored on stop and verified. No interactive
 combat results are claimed in this revision.
 
+Phase B static analysis confirms `+0x94`/`+0xA0` are spatial trajectory-shape
+offsets (sinusoidal arc weight, zero at endpoints), not duration controls. The
+actual temporal parameter is the interpolator duration at live `module+0x18`
+(with remaining time at `module+0x24`). `tools/camera_transition_static.py`,
+`tools/camera_transition_speed_runtime.py` and
+`tools/analyze_transition_experiment.py` provide fingerprint-verified static
+checks, a journaled probe-boundary 2x/4x duration trial and synchronized
+Phase B + UnrealProbe metrics; details and exact commands are in
+COMBAT_CAMERA_NATIVE_TRACE.md. No CameraLeapTime, asset, or cinematic changes.
+
 Phase B adds the `phase_b` profile for the confirmed transition caller
 `0x1384A40..0x1384F4C`, bounded before/after snapshots at `+0x90..+0xAF`, a
 shared high-resolution clock file read by UnrealProbe markers, and fixes for
