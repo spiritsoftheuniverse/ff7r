@@ -6,6 +6,7 @@ param(
     [ValidateSet('transition','minimal','empty','full')][string]$SampleMode = 'transition',
     [ValidateRange(16,1000)][int]$IntervalMs = 16,
     [ValidateRange(1,120)][int]$DurationSeconds = 20,
+    [switch]$LeaderProbe,
     [string[]]$ExtraHook = @(),
     [string]$CameraClass = 'EndPlayerCameraManager',
     [string]$ControllerClass = 'EndPlayerControllerBP_C'
@@ -60,6 +61,7 @@ return {
     duration_s = $DurationSeconds,
     extra_hooks = {$hooks},
     sdk_plan = $planConfig,
+    leader_probe = $($LeaderProbe.IsPresent.ToString().ToLowerInvariant()),
     sample_classes = {PlayerCameraManager=$(LuaString $CameraClass), PlayerController=$(LuaString $ControllerClass)}
 }
 "@

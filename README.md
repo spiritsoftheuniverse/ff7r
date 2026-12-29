@@ -364,3 +364,73 @@ v9 Python frozen-image inspection (including the empty unversioned inner
 header that caused the upstream API error), single-byte guarded staging, verification,
 isolated packing and baseline/test/rollback capture workflow. No change to the
 v7 runtime recorder is required. Start with inspection only.
+
+## v10: leader-change module evidence for Iceman
+
+Iceman found float32 mapping sites for CameraLeapTime (+0x60 in an
+unidentified native config structure) and the names EndLeaderChangeCameraModule,
+EndSimpleLeaderChangeCameraModule, DefaultLeaderChange and CameraLeapTimeScale.
+Neither a live owner of the configuration structure nor the actual camera
+interpolation consumer was established. Do not write to +0x60, or transpose
+the serialized asset offset 0x92B into a live UObject.
+
+The previous stock and changed IoStore override trials both crashed during
+startup; leave those packages removed. This revision needs no repack,
+new SDK dump, game executable changes, or gameplay writes.
+
+### Deploy (game closed)
+
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+powershell -ExecutionPolicy Bypass -File .\DEPLOY.ps1 -LeaderProbe -IntervalMs 16 -DurationSeconds 20 -SdkPlan .\captures\sdk_probe.tsv
+```
+
+If the previous SDK plan is not present, omit -SdkPlan and its argument
+(the leader probe does not require it). Leave F7 detached. F6 is not required.
+
+### Capture (two windows)
+
+Launch Rebirth, load into battle. Before pressing F8, start the optional
+read-only process companion from PowerShell:
+
+```powershell
+cd F:\dev\ff7r
+$exe = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe'
+$proc = @(Get-Process -Name 'ff7rebirth_' -ErrorAction Stop)
+if ($proc.Count -ne 1) { throw 'Expected exactly one Rebirth process' }
+py -3 .\tools\leader_vtables.py --pid $proc[0].Id --exe $exe --captures .\captures --seconds 90
+```
+
+Wait for Ready. Return to the game and press F8. Switch characters 3–4 times,
+with about two seconds between switches. Press F8 to stop, then F10 to export.
+Keep the game running until the companion finishes (or use Ctrl+C after the
+observations have been logged). If Windows denies access, do not circumvent
+protection; the Lua capture remains useful independently.
+
+Send the fresh capture_*.jsonl, leader_*.jsonl (if produced), and
+vtables_*.jsonl. The capture_id, scan number, marker_index and sample_index
+join the evidence. An empty sidecar/no observations means the class search
+did not yield accepted instances; check leader_scan events. A missing or
+rejected vptr is not an address to use. The companion ignores preexisting
+sidecars and accepts fresh observations at most three seconds old. It writes a
+fingerprint and ASLR-relative vtable/slot RVAs, not a dump of arbitrary memory.
+It does not assert that the first slots are the camera update functions.
+
+With -LeaderProbe, transition/minimal/full F8 modes do two exact class searches
+at the first sample, then following pawn changes and a follow-up at roughly
+350 ms (scheduler-dependent), at least 250 ms apart in sample-count units.
+At most 12 scan pairs and eight candidates per class per scan are inspected;
+no object wrappers are cached by the new probe. Searches may themselves stall
+a sample; existing perf counters remain available. Very short-lived modules
+or derived classes can be missed. The presence of an object is not proof of
+activation; absence from a bounded scan is not destruction. Fields are named
+read-only observations (CameraLeapTimeScale, AimLeapTime, EyeLeapTime), missing
+when not readable. No unverified native offsets or types are assigned.
+The default deployment (without -LeaderProbe) retains the previous sampling
+path; empty mode always bypasses the leader probe.
+
+The Python/Lua mock suite includes synthetic PE/virtual-table fixtures,
+rejection of stale/changed pointers, and marker-correlated snapshots. Windows
+process access and real module availability remain untested in the development
+environment. No GitHub Actions.

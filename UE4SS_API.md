@@ -111,3 +111,30 @@ The only supported invocation in data discovery remains the separately
 gated ordinary typed Engine GetDataTableRowNames helper described above.
 Container metadata does not cause a TMap or raw pointer read. This revision
 does not claim game-specific getter safety or live row access.
+
+## v10 exact-build leader module API review
+
+At c0a8d4cb259dccb8d7b58aec8b89e51c97222f9b:
+- [LuaUObject.hpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/include/LuaType/LuaUObject.hpp):
+  ObjectBase GetAddress returns the underlying remote C++ object's uintptr_t
+  as a Lua integer, not the address of the wrapper or the vtable. IsValid
+  checks the pointer for non-null; it is not a lifetime guarantee.
+- [LuaMod.cpp](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/UE4SS/src/Mod/LuaMod.cpp):
+  FindAllOf takes a short class name, returns nil or a 1-indexed table of
+  UObject wrappers. It can traverse the object list internally, so it is
+  used only at bounded observation points, never continuously at 16 ms.
+- [UObject docs](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/lua-api/classes/uobject.md):
+  GetClass, GetFullName, GetAddress and named property reads.
+- [FindAllOf docs](https://github.com/UE4SS-RE/RE-UE4SS/blob/c0a8d4c/docs/lua-api/global-functions/findallof.md):
+  non-default instance search. Exact class and non-CDO filtering is repeated
+  by the probe. No native member iteration or guessed property offsets.
+
+No verified Lua API exposes the raw native vptr. Use the optional external
+64-bit Windows Python reader instead of injecting a DLL. It requests only
+PROCESS_VM_READ and PROCESS_QUERY_LIMITED_INFORMATION. It checks the process
+image path, loaded PE headers against the disk PE, read-only image section
+membership of the primary x64 vptr candidate, executable-image vtable slots,
+and a stable repeated vptr read. The UClass candidate is checked separately.
+This is a snapshot, not proof of object lifetime or a particular virtual
+function's semantics. A missing or unreflected field is reported as missing;
+Lua numeric values alone do not prove C++ float type or field offset.

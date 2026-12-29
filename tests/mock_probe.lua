@@ -127,7 +127,18 @@ plan:write('data_storage\tEndCameraData\tRowMap\tUEndDataObject|TMap<FName, FEnd
 plan:write('data_read\tEndCameraData\tCount\tUEndDataObject|int32\n')
 plan:write('data_accessor\tFunction\t'..getter_path..'\t-\n')
 plan:close()
-package.preload.local_config=function() return {capture_dir=dir,sdk_plan=dir..'/plan.tsv'} end
+local leaderclass=object('Class /Script/End.EndLeaderChangeCameraModule')
+function leaderclass:GetAddress() return 0x20000 end
+local leaderobj=object('EndLeaderChangeCameraModule /Game/Test.Module',{CameraLeapTimeScale=1.5})
+function leaderobj:GetAddress() return 0x30000 end
+function leaderobj:GetClass() return leaderclass end
+local leader_queries=0
+function FindAllOf(cls)
+    leader_queries=leader_queries+1
+    assert(cls=='EndLeaderChangeCameraModule' or cls=='EndSimpleLeaderChangeCameraModule')
+    if cls=='EndLeaderChangeCameraModule' then return {leaderobj} end
+end
+package.preload.local_config=function() return {capture_dir=dir,sdk_plan=dir..'/plan.tsv',leader_probe=true} end
 dofile('UnrealProbe/Scripts/main.lua')
 assert(loop and next(keys))
 press('F6')
@@ -148,6 +159,9 @@ cam.BlendTimeToGo=0.25
 pc.Pawn=object('Tifa /Game/Test.Tifa')
 loop(); flush()
 assert(searches==initial_searches and names_calls==1)
+assert(leader_queries==2)
+for i=1,24 do loop(); flush() end
+assert(leader_queries==4) -- switch-correlated scan only; no per-frame search
 assert(select('#',registered[path][2](param,number))==0)
 press('F8')
 press('F8') -- refused until export

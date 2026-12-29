@@ -1,5 +1,6 @@
 local R = require('probe.reflection')
 local Data = require('probe.data')
+local Leader = require('probe.leader')
 local Recorder = require('probe.recorder')
 local Hooks = require('probe.hooks')
 local array = require('probe.json').array
@@ -20,6 +21,7 @@ local mode = config.sample_mode or 'transition'
 local duration = math.max(1,math.min(120,math.floor(tonumber(config.duration_s) or 20)))
 local recorded_mode, last_pawn, discovered = nil,nil,{}
 local scheduler_errors=0
+local leader, capture_id
 local cached = {}
 local perf = {polls=0, clock_s=0, max_clock_s=0}
 local transition = {BlendTimeToGo=true,['CameraCachePrivate.TimeStamp']=true,['ViewTarget.Target']=true,['PendingViewTarget.Target']=true,['PendingViewTarget.POV.Location.X']=true,['PendingViewTarget.POV.Location.Y']=true,['PendingViewTarget.POV.Location.Z']=true,['BlendParams.BlendTime']=true,['BlendParams.BlendExp']=true,['BlendParams.BlendFunction']=true}
@@ -60,7 +62,7 @@ local function export(r, label, meta)
         math.floor((os.clock()%1000)*1000), serial)
     local path = config.capture_dir..'/'..name
     meta.profile = profile.id
-    meta.probe_revision = 'camera-data-v7'
+    meta.probe_revision = 'camera-data-v10'
     meta.clock_note = 'unix_s is coarse wall time; lua_clock_s is platform-dependent Lua os.clock; sequence is canonical'
     local saved, err = r:export(path, meta)
     if saved then log('exported '..path) else log('export failed: '..tostring(err)) end
@@ -91,6 +93,7 @@ end
 local function sample()
     local t=os.clock()
     sample_index=sample_index+1
+    local pawn_changed=false
     for _,entry in ipairs(cached) do
         local row={requested_class=entry.class,resolution=entry.method,sample_index=sample_index,fields={},missing=array()}
         if entry.name and R.valid(entry.obj) then
@@ -121,6 +124,7 @@ local function sample()
         if type(pawn)=='string' then
             if last_pawn and pawn~=last_pawn then
                 marker=marker+1
+                pawn_changed=true
                 emit('marker',{label='pawn_change',index=marker,from=last_pawn,to=pawn,sample_index=sample_index})
             end
             last_pawn=pawn
@@ -129,6 +133,7 @@ local function sample()
             for _,p in ipairs(entry.paths) do if p.key=='Pawn' then last_pawn=nil; break end end
         end
     end
+    if leader then leader:poll(sample_index,pawn_changed,marker) end
     local elapsed=os.clock()-t
     perf.polls=perf.polls+1
     perf.clock_s=perf.clock_s+elapsed
@@ -139,6 +144,7 @@ local function stop(reason)
     emit('recording_stop',{reason=reason})
     capture.active=false
     cached={}
+    leader=nil
     log('stopped: '..#capture.lines..' events, '..capture.dropped..' dropped; F10 exports')
 end
 local function bind(key, fn)
@@ -172,7 +178,16 @@ bind('F8', function()
     local resolve_start=os.clock()
     resolve(); recorded_mode=mode; last_pawn=nil; scheduler_errors=0; perf={polls=0,clock_s=0,max_clock_s=0,resolve_clock_s=os.clock()-resolve_start,skipped_pending=0,max_queue_clock_s=0}
     capture:reset(); marker=0; sample_index=0; started=os.time(); capture_hooks=tracer:list(); capture_hook_status=tracer.status; exported=false
-    emit('recording_start',{hooks=capture_hooks, hook_status=capture_hook_status, interval_ms=interval,sample_mode=recorded_mode,duration_s=duration})
+    capture_id=string.format('%s_%06d_%03d',os.date('%Y%m%d-%H%M%S'),math.floor((os.clock()%1000)*1000),generation)
+    leader=nil
+    if config.leader_probe and mode~='empty' then
+        local path=config.capture_dir..'/leader_'..capture_id..'.jsonl'
+        -- Refuse reuse of a previous sidecar.
+        local old=io.open(path,'rb')
+        if old then old:close(); emit('leader_status',{status='sidecar_exists'})
+        else leader=Leader.new(path,capture_id,emit,interval) end
+    end
+    emit('recording_start',{capture_id=capture_id,leader_probe=leader~=nil,hooks=capture_hooks, hook_status=capture_hook_status, interval_ms=interval,sample_mode=recorded_mode,duration_s=duration})
     log('recording started: '..recorded_mode..' / '..interval..' ms / '..duration..' s')
 end)
 bind('F11', function()
@@ -187,7 +202,7 @@ end)
 bind('F10', function()
     if not started then log('no capture yet'); return end
     stop('export')
-    exported = export(capture,'capture',{mode='trace', sample_mode=recorded_mode, duration_s=duration, scheduler_errors=scheduler_errors, performance=perf, started_unix_s=started, hooks=capture_hooks,
+    exported = export(capture,'capture',{mode='trace', capture_id=capture_id, sample_mode=recorded_mode, duration_s=duration, scheduler_errors=scheduler_errors, performance=perf, started_unix_s=started, hooks=capture_hooks,
         hook_status=capture_hook_status, sample_interval_ms=interval, max_events=capture.limit, max_bytes=capture.max_bytes})
 end)
 -- Compatibility scheduler for UE4SS 3.x / Rebirth builds; only one queued task.
@@ -209,4 +224,4 @@ LoopAsync(interval,function()
     if not scheduled then pending=false; scheduler_errors=scheduler_errors+1 end
     return false
 end)
-log('ready: camera-data-v7; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
+log('ready: camera-data-v10; F6 discovery, F7 hooks, F8 start/stop, F9 marker, F10 export, F11 cycle transition/minimal/empty/full')
