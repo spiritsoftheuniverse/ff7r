@@ -434,3 +434,52 @@ The Python/Lua mock suite includes synthetic PE/virtual-table fixtures,
 rejection of stale/changed pointers, and marker-correlated snapshots. Windows
 process access and real module availability remain untested in the development
 environment. No GitHub Actions.
+
+## v11: offline leader-change registration investigation
+
+The actual v10 battle capture recorded 933 polls, nine pawn-change markers,
+24 successful exact-class searches and zero matching instances. Maximum
+sample-cycle time was 319 ms. The vtable companion produced a valid PE/PID
+header but received no instance sidecar records. Do not repeat v10 or increase
+its scan frequency. Zero results do not prove these classes do not exist;
+native-only, differently named, or short-lived objects remain possible.
+
+Instead run the new offline scanner on the unchanged executable. It does not
+attach to a process, change files in the game directory, or need a new capture.
+It compares the SHA-256 to the actual v10 companion header before using any
+Iceman RVAs. If the game was updated, obtain new static analysis for that build
+instead of reusing addresses.
+
+```powershell
+cd F:\dev\ff7r
+git pull --ff-only origin main
+$exe = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe'
+$fp = '.\captures\vtables_90540_1798571443437521600.jsonl'
+py -3 -m pip install capstone
+py -3 .\tools\leader_static.py --exe $exe --fingerprint $fp --out .\captures\leader-static-v11.json
+```
+
+Use the original v10 header path if renamed; an actually empty file cannot
+authenticate the binary. The uploaded header has SHA-256
+752807180c4ed919667ff0ec163046410187e873888dd75248e78aaa72e363dc.
+Capstone is optional for raw pointer evidence but needed for instruction
+boundaries, call edges and possible vptr stores. Output must be a new filename.
+
+The report contains ASCII/UTF-16 name RVAs, nearby absolute data/code pointers,
+RIP-relative byte-pattern candidates (including nearby string-table references),
+runtime-function ranges from .pdata, optional MSVC RTTI locator/table chains,
+and up to 128 decoded unwind-backed functions with one direct-call/address-taken
+hop. Read-only image pointer arrays with several executable slots are
+candidate tables, not automatically proven vtables. A possible vptr store is
+a nearby LEA/register-store pattern and requires disassembly review. The RTTI
+chain is stronger structural evidence but does not identify the update slot.
+RIP pattern hits not decoded from a function boundary remain unverified.
+Unwind-less functions, indirect call paths, names without direct references,
+and stripped RTTI can be missed; bounded scans are not exhaustive.
+
+Send only leader-static-v11.json to Iceman. Its assignment is to resolve
+registration/constructor ownership and update call paths, then identify a
+leader-change-specific duration field or interpolation calculation. No live
+writes, hooks, packaging, executable changes or save edits in this revision.
+No UE4SS redeployment is needed. Mock tests exercise PE bounds and RVA mapping,
+RIP candidates, registration pointers and a synthetic MSVC RTTI chain.
