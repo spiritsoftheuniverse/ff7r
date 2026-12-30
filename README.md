@@ -609,3 +609,11 @@ pre-trigger ring plus the confirmed camera chain to correlate manual D-pad
 dispatch with leader reassignment and camera transition. See
 COMBAT_CAMERA_NATIVE_TRACE.md for Phase A counts, Phase B static findings and
 exact capture commands; no gameplay parameter is modified.
+
+
+## Standalone FastCombatSwitching
+
+The successful F8 trial is now available as a separate, automatically
+activated 4x (configurable 1–8x) UE4SS mod. See [installation, local ZIP
+packaging, compatibility and uninstall](FAST_COMBAT_SWITCHING.md).
+Do not install alongside UnrealProbe.

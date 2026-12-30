@@ -20,6 +20,7 @@ $mods = Join-Path $UE4SSRoot 'Mods'
 $target = Join-Path $mods 'UnrealProbe'
 $source = Join-Path $PSScriptRoot 'UnrealProbe'
 if (Get-Process -Name 'ff7rebirth*' -ErrorAction SilentlyContinue) { throw 'Close Rebirth first.' }
+if (Test-Path -LiteralPath (Join-Path $mods 'FastCombatSwitching')) { throw 'FastCombatSwitching conflicts. Run UNINSTALL_FAST_SWITCH.ps1 first.' }
 if (!(Test-Path -LiteralPath $mods -PathType Container)) { throw "UE4SS Mods directory does not exist: $mods" }
 if (!(Test-Path -LiteralPath (Join-Path $source 'Scripts\main.lua') -PathType Leaf)) { throw 'Probe source missing.' }
 function Assert-Owned([string]$Path) {
