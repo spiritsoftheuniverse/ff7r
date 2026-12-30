@@ -47,6 +47,7 @@ RUN_FILES = {
     "launcher_log": "launcher.log",
     "ue4ss_log": "ue4ss_log.txt",
     "timestamp": "launcher_timestamps.jsonl",
+    "progress": "analysis_progress.json",
     "analysis_bundle": "analysis_bundle",
 }
 

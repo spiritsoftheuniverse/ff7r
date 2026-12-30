@@ -23,6 +23,8 @@ from .schema import (BUNDLE_FILES, CONFIDENCE_INFERRED, CONFIDENCE_MEASURED, CON
                      CONFIDENCE_USER, MILESTONE_NAMES, RUN_FILES, QPC_FREQ, read_json, read_jsonl, utc_ns_to_iso)
 from . import etw_analysis
 from .etw_analysis import ModuleRegistry, analyze_files, analyze_gpu, analyze_samples, analyze_threads
+from .etw_stream import EtwDataset, ingest_jsonl
+from .progress import Progress
 
 FILE_UTC = 116444736000000000  # FILETIME epoch difference in 100 ns
 
@@ -323,19 +325,9 @@ class StartupAnalyzer:
         self.window_timeline = read_jsonl(self.run_dir / RUN_FILES["window_timeline"])
         self.window_summary = read_json(self.run_dir / "window_observer_summary.json", {}) or {}
         self.etw_meta = read_json(self.run_dir / RUN_FILES["etw_meta"], {}) or {}
-        self.etw_events = []
-        etw_path = self.run_dir / RUN_FILES["etw_events"]
-        if etw_path.exists():
-            # stream JSONL to bound memory
-            with open(etw_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        self.etw_events.append(json.loads(line))
-                    except ValueError:
-                        continue
+        self.etw_path = self.run_dir / RUN_FILES["etw_events"]
+        self.etw_dataset: EtwDataset = EtwDataset()
+        self.registry: ModuleRegistry | None = None
         self.ue4ss_text = None
         p = self.run_dir / RUN_FILES["ue4ss_log"]
         if p.exists():
@@ -357,6 +349,38 @@ class StartupAnalyzer:
         self.start_ns: int | None = None
         self.notes: list[str] = []
         self.unresolved: list[str] = []
+
+    # -- ETW streaming ingestion / module registry ------------------------
+    def load_etw(self, progress: Progress | None = None):
+        """Stream etw_events.jsonl into compact columnar structures (one pass)."""
+        if not self.etw_path.exists():
+            self.etw_dataset = EtwDataset()
+            return self.etw_dataset
+        if progress is not None:
+            try:
+                total_bytes = self.etw_path.stat().st_size
+            except OSError:
+                total_bytes = None
+            progress.begin("event_ingestion", total=total_bytes, unit="bytes")
+            self.etw_dataset = ingest_jsonl(self.etw_path, self.pid, progress=progress)
+            progress.end("event_ingestion", events=self.etw_dataset.total_events,
+                         extra={"lines": self.etw_dataset.total_events,
+                                "invalid": self.etw_dataset.invalid_lines,
+                                "large_file_mb": round(self.etw_dataset.source_bytes / 1048576.0, 1)})
+        else:
+            self.etw_dataset = ingest_jsonl(self.etw_path, self.pid)
+        return self.etw_dataset
+
+    def get_registry(self) -> ModuleRegistry:
+        if self.registry is None:
+            self.registry = ModuleRegistry(
+                self.etw_dataset.images, self.pid, self.exe_path, self.exe_verified,
+                extra_module_dirs=[str(Path(self.exe_path).parent / "ue4ss")] if self.exe_path else None)
+        return self.registry
+
+    @property
+    def has_etw_events(self) -> bool:
+        return bool(self.etw_dataset and self.etw_dataset.total_events > 0)
 
     # -- anchors ---------------------------------------------------------
     def compute_anchors(self):
@@ -380,14 +404,12 @@ class StartupAnalyzer:
                 self.launch_dispatch_ns = t.get("utc_ns")
         self.process_creation_ns = (self.manifest.get("process") or {}).get("creation_time_utc_ns")
         self.etw_process_start = None
-        for e in self.etw_events:
-            if e.get("cls") == "process" and e.get("op") == "start" and e.get("pid") == self.pid:
-                self.etw_process_start = e["utc_ns"]
-                break
+        if self.etw_dataset is not None:
+            self.etw_process_start = self.etw_dataset.process_start_by_pid.get(self.pid)
         self.anchor_ns = self.etw_process_start or self.process_creation_ns
         self.start_ns = self.anchor_ns
         if self.stop_ns is None:
-            cands = [e["utc_ns"] for e in self.etw_events[:100000] if e.get("utc_ns")]
+            cands = [x for x in (self.etw_dataset.first_event_ns, self.etw_dataset.last_event_ns) if x]
             cands += [e.get("utc_ns") for e in self.window_timeline if e.get("utc_ns")]
             cands += [e.get("utc_ns") for e in self.probe_events if e.get("utc_ns")]
             cands += [e.get("utc_ns") for e in self.process_samples if e.get("utc_ns")]
@@ -673,16 +695,16 @@ class StartupAnalyzer:
                 "upper bound for mods that logged before that point, lower bound for async mods after it")
         # UE4SS / native DLL image loads from ETW
         dlls = []
-        for e in self.etw_events:
-            if e.get("cls") == "image" and e.get("pid") == self.pid:
+        for e in self.etw_dataset.images:
+            if e.get("pid") == self.pid:
                 name = str(e.get("name") or "")
                 base = name.replace("/", "\\").rsplit("\\", 1)[-1]
                 low = base.lower()
                 if low in ("ue4ss.dll", "dwmapi.dll", "xinput1_3.dll", "xinput1_4.dll") or "mods\\" in name.lower().replace("/", "\\") \
                         or low in ("fastcombatswitching.dll", "startupclock.dll", "unrealprobenativetracer.dll"):
-                    dlls.append({"name": base, "path": name, "t_ns": e["utc_ns"], "t_ms": self.rel_ms(e["utc_ns"]),
+                    dlls.append({"name": base, "path": name, "t_ns": e["t_ns"], "t_ms": self.rel_ms(e["t_ns"]),
                                  "base": hex(int(e.get("addr") or 0)), "size": e.get("size")})
-        u["ue4ss_and_mod_dll_image_loads"] = dlls
+        u["ue4ss_and_mod_dll_image_loads"] = sorted(dlls, key=lambda x: x["t_ns"])
         # signature scanning markers actually observed
         u["signature_scan_observations"] = {
             "log_first_line_to_first_mod_start_ms": u.get("signature_and_setup_window_ms"),
@@ -747,45 +769,65 @@ class StartupAnalyzer:
             s00c.append(cand(self.process_creation_ns, CONFIDENCE_INFERRED, "GetProcessTimes",
                              "process creation FILETIME (Windows ticks ~15.6 ms)"))
         set_ms("S00", s00c, sem["S00"])
+        # Prefer the measured ETW ProcessStart event over the ~15.6 ms GetProcessTimes
+        # creation timestamp even when the latter is a fraction of a millisecond earlier.
+        if self.etw_process_start and ms["S00"]["status"] == "resolved":
+            for c in ms["S00"]["candidates"]:
+                if c["source"] == "etw_process_start":
+                    ms["S00"].update({"confidence": c["confidence"], "source": c["source"],
+                                      "time_utc_ns": c["t_ns"], "time_utc": c["utc"],
+                                      "t_ms_from_s00": c["t_ms_from_s00"], "basis": c["basis"]})
+                    break
         if ms["S00"]["status"] == "resolved" and anchor is None:
             self.anchor_ns = ms["S00"]["time_utc_ns"]
 
         # S01 candidates only (unresolved: no authoritative executable-entry instrumentation)
         s01c = []
-        reg_probe = ModuleRegistry(self.etw_events, self.pid, self.exe_path, self.exe_verified)
+        reg_probe = self.get_registry()
         main_first_sample = None
-        if self.main_thread is not None:
-            for e in self.etw_events:
-                if e.get("cls") == "sample" and e.get("tid") == self.main_thread and e.get("pid") == self.pid:
-                    st = e.get("stack") or []
-                    if st:
-                        fr = reg_probe.resolve(int(st[0]), e["utc_ns"])
-                        if fr.get("module") and self.exe_path and fr["module"] == os.path.basename(self.exe_path).lower():
-                            main_first_sample = e["utc_ns"]
-                            break
+        exe_base = os.path.basename(self.exe_path).lower() if self.exe_path else None
+        ds = self.etw_dataset
+        if self.main_thread is not None and ds is not None and ds.sample_t:
+            n_s = len(ds.sample_t)
+            order_s = range(n_s) if ds.sample_sorted else sorted(range(n_s), key=ds.sample_t.__getitem__)
+            exe_base = exe_base
+            for si in order_s:
+                if int(ds.sample_tid[si]) != self.main_thread:
+                    continue
+                ip = int(ds.sample_ip[si])
+                if not ip:
+                    slen = int(ds.sample_len[si])
+                    if slen:
+                        ip = int(ds.sample_pool[int(ds.sample_off[si])])
+                if not ip:
+                    continue
+                t_ns = int(ds.sample_t[si])
+                fr = reg_probe.resolve(ip, t_ns)
+                if fr.get("module") and exe_base and fr["module"] == exe_base:
+                    main_first_sample = t_ns
+                    break
         if main_first_sample:
             s01c.append(cand(main_first_sample, CONFIDENCE_INFERRED, "etw_sampled_profile",
                              "first observed CPU sample in main executable (late upper bound, not entry)", {"not_milestone": True}))
         set_ms("S01", [], sem["S01"], note="executable entry is not directly observed; first main-image sample recorded as a candidate only")
         ms["S01"]["candidates"] = s01c
 
-        # S02/S03 candidates
+        # S02/S03 candidates (images are already a tiny sorted-by-time list)
         s02c = []
-        for e in self.etw_events:
-            if e.get("cls") == "image" and e.get("pid") == self.pid:
-                base = str(e.get("name") or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
-                if base == "ntdll.dll":
-                    s02c.append(cand(e["utc_ns"], CONFIDENCE_INFERRED, "etw_image_load", "ntdll.dll image load in target process (loader active)"))
-                    break
+        target_images = sorted((e for e in ds.images if e.get("pid") == self.pid), key=lambda e: e["t_ns"])
+        for e in target_images:
+            base = str(e.get("name") or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if base == "ntdll.dll":
+                s02c.append(cand(e["t_ns"], CONFIDENCE_INFERRED, "etw_image_load", "ntdll.dll image load in target process (loader active)"))
+                break
         set_ms("S02", [], sem["S02"], note="loader initialization is a phase, not a single observed instant; image-load activity recorded as evidence")
         ms["S02"]["candidates"] = s02c
         s03c = []
-        for e in self.etw_events:
-            if e.get("cls") == "image" and e.get("pid") == self.pid:
-                base = str(e.get("name") or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
-                if base == os.path.basename(self.exe_path or "").lower():
-                    s03c.append(cand(e["utc_ns"], CONFIDENCE_INFERRED, "etw_image_load", "main executable mapped (pre-initialization candidate)"))
-                    break
+        for e in target_images:
+            base = str(e.get("name") or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if base == os.path.basename(self.exe_path or "").lower():
+                s03c.append(cand(e["t_ns"], CONFIDENCE_INFERRED, "etw_image_load", "main executable mapped (pre-initialization candidate)"))
+                break
         set_ms("S03", [], sem["S03"], note="UE pre-initialization boundary requires native instrumentation; see reverse_engineering_targets")
         ms["S03"]["candidates"] = s03c
 
@@ -837,16 +879,9 @@ class StartupAnalyzer:
             d = e.get("data") or {}
             s08c.append(cand(e["utc_ns"], d.get("confidence") or CONFIDENCE_INFERRED, "ue4ss_probe_object_presence",
                              f"probe object_first_seen class={d.get('cls')}: {d.get('note')}", {"probe_event_seq": e.get("seq")}))
-        first_container = None
-        for e in sorted(self.etw_events, key=lambda x: x.get("utc_ns") or 0):
-            if e.get("cls") in ("file_create", "file_rw") and e.get("pid") == self.pid:
-                p = str(e.get("path") or "").lower()
-                if e.get("cls") == "file_create" or (e.get("cls") == "file_rw" and e.get("op") == "read"):
-                    if p.endswith((".ucas", ".utoc", ".pak")):
-                        first_container = e
-                        break
+        first_container = ds.first_container_io
         if first_container:
-            s08c.append(cand(first_container["utc_ns"], CONFIDENCE_INFERRED, "etw_file_io",
+            s08c.append(cand(first_container["t_ns"], CONFIDENCE_INFERRED, "etw_file_io",
                              f"first IoStore/Pak open/read ({first_container.get('path')}); evidence of asset IO, not proof of data-init start"))
         set_ms("S08", s08c, sem["S08"], note="first data-object sighting or first container IO is an inferred boundary")
         # Prefer a probe data-object sighting over the ETW container-IO fallback as
@@ -1004,83 +1039,124 @@ class StartupAnalyzer:
             self.metrics["phase_durations_ms"][name] = {
                 "duration_ms": round((b - a) / 1e6, 3), "start_ms": self.rel_ms(a), "end_ms": self.rel_ms(b)}
 
-    def analyze_etw_native(self):
-        registry = ModuleRegistry(self.etw_events, self.pid, self.exe_path, self.exe_verified,
-                                  extra_module_dirs=[str(Path(self.exe_path).parent / "ue4ss")] if self.exe_path else None)
+    def reselect_main_thread_accounting(self, new_tid: int | None):
+        """State-machine accounting is computed for all threads in one pass; if the
+        final ETW-sample-refined main-thread candidate differs from the preliminary
+        one, select its totals/phases without re-running the state machine."""
+        tr = self.etw_threads
+        if not tr.get("available") or new_tid is None:
+            return
+        if tr.get("main_thread_candidate") == new_tid:
+            return
+        found = None
+        for t in tr.get("threads", []):
+            if t.get("tid") == new_tid:
+                found = t
+                break
+        for t in tr.get("threads", []):
+            t["is_main_candidate"] = (t.get("tid") == new_tid)
+        if found is not None:
+            tr["main_thread_totals_ms"] = {k: found[k] for k in ("running_ms", "ready_ms", "blocked_ms", "unknown_ms") if found.get(k) is not None}
+            tr["main_thread_phases_ms"] = found.get("phases", {})
+        tr["main_thread_candidate"] = new_tid
+
+    def analyze_etw_native(self, progress: Progress | None = None):
+        ds = self.etw_dataset
+        registry = self.get_registry()
+        self.registry = registry
         proc_cpu_ms = None
         if self.proc_analysis.get("process_cpu_total_s") is not None:
             proc_cpu_ms = self.proc_analysis.get("cpu_delta_observed_s", 0) * 1000.0
         interval = self.etw_meta.get("sample_profile_interval_ms")
-        self.etw_samples = analyze_samples(self.etw_events, registry, self.pid, self.main_thread,
-                                           self.phase_list, interval, proc_cpu_ms)
-        # Re-run main thread identification with ETW sample evidence if we lacked it before.
-        self.etw_threads = analyze_threads(self.etw_events, self.pid, self.main_thread, self.phase_list,
-                                           self.start_ns, self.stop_ns, registry)
-        self.etw_files = analyze_files(self.etw_events, self.pid, self.phase_list)
-        self.registry = registry
+        if progress is not None:
+            progress.begin("native_stack_aggregation", total=len(ds.sample_t), unit="samples")
+        self.etw_samples = analyze_samples(ds, registry, self.pid, self.main_thread, self.phase_list,
+                                           interval, proc_cpu_ms, progress=progress)
+        if progress is not None:
+            progress.end("native_stack_aggregation", events=len(ds.sample_t),
+                         extra={"unique_stacks": self.etw_samples.get("unique_stack_signatures"),
+                                "functions": len(self.etw_samples.get("functions", [])),
+                                "resolve_hits": registry.stats.get("resolve_cache_hits", 0),
+                                "resolve_misses": registry.stats.get("resolve_misses", 0)})
+        # Refine the main-thread identification using ETW sampled stacks before
+        # thread accounting; state-machine accounting itself covers all threads.
+        self.identify_main_thread(self.window_analysis, self.etw_samples)
+        # Write completed native hotspots atomically now so partial results survive.
+        try:
+            self._wj(self.run_dir / RUN_FILES["native_hotspots"], self.build_native_hotspots_payload())
+        except Exception:
+            pass
+        if progress is not None:
+            progress.begin("thread_accounting", total=len(ds.cs_t) + len(ds.rd_t), unit="events")
+        self.etw_threads = analyze_threads(ds, self.pid, self.main_thread, self.phase_list,
+                                           self.start_ns, self.stop_ns, registry, progress=progress)
+        self.etw_threads["main_thread_candidate"] = self.main_thread
+        if progress is not None and progress.current and progress.current.get("stage") == "thread_accounting":
+            progress.end("thread_accounting", events=0, extra={"available": False})
+        try:
+            self._wj(self.run_dir / RUN_FILES["thread_waits"], self.build_thread_waits_payload())
+        except Exception:
+            pass
+        if progress is not None:
+            progress.begin("file_and_disk_analysis",
+                           total=len(ds.file_creates) + len(ds.file_rws) + len(ds.disks), unit="events")
+        self.etw_files = analyze_files(ds, self.pid, self.phase_list, progress=progress)
+        if progress is not None:
+            progress.end("file_and_disk_analysis",
+                         events=len(ds.file_creates) + len(ds.file_rws) + len(ds.disks),
+                         extra={"files": len(self.etw_files.get("top_files_by_bytes", []))})
+        try:
+            self._wj(self.run_dir / RUN_FILES["file_activity"], self.build_file_activity_payload())
+            self._wj(self.run_dir / RUN_FILES["asset_activity"], self.build_asset_activity_payload())
+        except Exception:
+            pass
 
-    # -- reports ---------------------------------------------------------
-    def write_outputs(self):
-        rd = self.run_dir
-        bundle_dir = rd / BUNDLE_FILES["summary"].replace(BUNDLE_FILES["summary"], "analysis_bundle")
-        bundle_dir.mkdir(parents=True, exist_ok=True)
-        ms = self.milestones
-        anchor = self.anchor_ns
-        stop = self.stop_ns
-        # ---- milestones.jsonl (milestones + separate observation events) ----
-        with open(rd / RUN_FILES["milestones"], "w", encoding="utf-8", newline="\n") as f:
-            for mid in [f"S{i:02d}" for i in range(16)]:
-                m = ms[mid]
-                rec = {"record_type": "milestone", **m}
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            obs = self.collect_observations()
-            for o in obs:
-                f.write(json.dumps({"record_type": "observation", **o}, ensure_ascii=False) + "\n")
-        # ---- observation list for timeline bundle ----
-        observations = self.collect_observations()
-        # ---- native_hotspots.json ----
-        top_funcs = self.etw_samples["functions"][:300]
+    # -- report payload builders (also used for partial atomic writes) ----
+    def build_native_hotspots_payload(self) -> dict:
+        s = self.etw_samples
         hotspots = {
-            "source": "etw_sampled_profile_with_stackwalk" if self.etw_samples["sample_count"] else "unavailable",
+            "source": "etw_sampled_profile_with_stackwalk" if s["sample_count"] else "unavailable",
             "symbolication": "pe_exception_directory_function_boundaries_no_pdb",
             "example_note": "inclusive/exclusive sample counts are statistical estimates from CPU sampling",
-            "sample_count": self.etw_samples["sample_count"],
-            "sample_weight": self.etw_samples["sample_weight"],
-            "sample_interval_ms": self.etw_samples["sample_interval_ms"],
-            "estimated_cpu_ms_used": self.etw_samples["estimated_cpu_ms_used"],
+            "sample_count": s["sample_count"], "sample_weight": s["sample_weight"],
+            "sample_interval_ms": s["sample_interval_ms"], "estimated_cpu_ms_used": s["estimated_cpu_ms_used"],
             "estimated_cpu_ms_source": "process_cpu_time_normalized_by_sample_share" if self.proc_analysis.get("process_cpu_total_s") else "samples_x_interval",
             "stack_coverage": {
-                "samples_with_stack": self.etw_samples["samples_with_stack"],
-                "stack_coverage_fraction": self.etw_samples["stack_coverage_fraction"],
-                "frames_total": self.etw_samples["frames_total"],
-                "frames_unresolved": self.etw_samples["frames_unresolved"],
-                "frame_resolution_fraction": self.etw_samples["frame_resolution_fraction"],
-                "leaf_unresolved_samples": self.etw_samples["leaf_unresolved_samples"],
+                "samples_with_stack": s["samples_with_stack"],
+                "stack_coverage_fraction": s["stack_coverage_fraction"],
+                "frames_total": s["frames_total"], "frames_unresolved": s["frames_unresolved"],
+                "frame_resolution_fraction": s["frame_resolution_fraction"],
+                "leaf_unresolved_samples": s["leaf_unresolved_samples"],
                 "interpreter_note": "frame resolution uses image mappings valid at each event timestamp; unresolved frames are retained",
             },
+            "unique_stack_signatures": s.get("unique_stack_signatures"),
             "unresolved_frames_retained": True,
-            "functions": top_funcs,
+            "functions": s["functions"][:300],
             "limitations": [
                 "Function ranges come from PE exception directories (.pdata) of local images; no PDB symbol names are used",
                 "Non-main modules without an accessible local PE are aggregated at module level",
                 "Inclusive percentages can overlap across functions; exclusive samples are disjoint per sample leaf",
+                "Sampled-stack counts are statistical CPU-sampling estimates, not measured invocation durations",
             ],
             "etw_meta": {k: v for k, v in self.etw_meta.items() if k not in ("counts",)},
         }
-        if not self.etw_events:
+        if not self.has_etw_events:
             hotspots["reason"] = (self.manifest.get("capture", {}).get("wpr", {}).get("skipped_reason")
                                   or self.manifest.get("capture", {}).get("etw_extract", {}).get("error")
                                   or "no extracted ETW events")
-        self._wj(rd / RUN_FILES["native_hotspots"], hotspots)
-        # ---- thread_waits.json ----
+        return hotspots
+
+    def build_thread_waits_payload(self) -> dict:
         main_tid = self.main_thread
         waits = self.etw_threads.get("waits", [])
         for w in waits:
             w["t_ms_from_s00"] = self.rel_ms(w.get("start_ns"))
             w["end_ms_from_s00"] = self.rel_ms(w.get("end_ns"))
             w["is_main_candidate_thread"] = (w.get("tid") == main_tid)
-        waits_sorted = sorted(waits, key=lambda w: -float(w.get("duration_ms") or 0))
-        thread_waits = {
+        # Main-thread waits first (critical path visibility), then by duration.
+        waits_sorted = sorted(waits, key=lambda w: (0 if w.get("is_main_candidate_thread") else 1,
+                                                    -float(w.get("duration_ms") or 0)))
+        return {
             "available": self.etw_threads.get("available", False),
             "source": "etw_cswitch_and_readythread" if self.etw_threads.get("available") else "unavailable",
             "reason": self.etw_threads.get("reason") if not self.etw_threads.get("available") else None,
@@ -1090,24 +1166,33 @@ class StartupAnalyzer:
             "main_thread_totals_ms": self.etw_threads.get("main_thread_totals_ms", {}),
             "phase_threads": [t for t in self.etw_threads.get("threads", []) if t.get("is_main_candidate") or t.get("running_ms", 0) > 100],
             "top_waits": [{**w, "stack_functions": (w.get("stack_functions") or [])[:16]} for w in waits_sorted[:200]],
-            "wait_count": len(waits),
+            "wait_count": self.etw_threads.get("wait_count", len(waits)),
+            "blocked_ms_total": self.etw_threads.get("blocked_ms_total"),
+            "distinct_wait_stack_signatures": self.etw_threads.get("distinct_wait_stack_signatures"),
+            "resolved_wait_stack_signatures": self.etw_threads.get("resolved_wait_stack_signatures"),
+            "resolved_signature_blocked_ms_coverage": self.etw_threads.get("resolved_signature_blocked_ms_coverage"),
+            "no_stack_wait_count": self.etw_threads.get("no_stack_wait_count"),
+            "no_stack_wait_ms": self.etw_threads.get("no_stack_wait_ms"),
             "blocking_functions": self.etw_threads.get("blocking_functions", [])[:80],
             "thread_cpu_sampler": self.thread_cpu_analysis,
             "limitations": self.etw_threads.get("limitations", []) + [
                 "If ETW CSwitch/ReadyThread events are unavailable, only per-thread CPU deltas are reported; ready/blocked time is unknown, not inferred from process-wide CPU"
             ],
         }
-        self._wj(rd / RUN_FILES["thread_waits"], thread_waits)
-        # ---- file_activity.json / asset_activity.json ----
+
+    def build_file_activity_payload(self) -> dict:
         fa = self.etw_files
         fa["etw_meta"] = {k: self.etw_meta.get(k) for k in ("events_lost", "event_count", "has_call_stacks", "sample_profile_interval_ms", "counts", "truncated_classes")}
         if not fa.get("available"):
             fa["reason"] = (self.manifest.get("capture", {}).get("wpr", {}).get("skipped_reason")
                             or self.manifest.get("capture", {}).get("etw_extract", {}).get("error")
                             or "no file/disk ETW events extracted")
-        self._wj(rd / RUN_FILES["file_activity"], fa)
+        return fa
+
+    def build_asset_activity_payload(self) -> dict:
+        fa = self.etw_files
         classes = fa.get("classes", {})
-        asset = {
+        return {
             "available": fa.get("available", False),
             "note": "IoStore container offsets are not mapped to package identities; package names are not inferred",
             "classes": {k: v for k, v in classes.items() if k in ("iostore_ucas", "iostore_utoc", "pak", "shader_or_pso_cache",
@@ -1118,7 +1203,30 @@ class StartupAnalyzer:
             "large_reads_before_menu": self._large_reads_before_menu(fa),
             "package_identity_resolution": "not_available_without_additional_metadata",
         }
-        self._wj(rd / RUN_FILES["asset_activity"], asset)
+
+    # -- reports ---------------------------------------------------------
+    def write_outputs(self):
+        rd = self.run_dir
+        bundle_dir = rd / BUNDLE_FILES["summary"].replace(BUNDLE_FILES["summary"], "analysis_bundle")
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        ms = self.milestones
+        anchor = self.anchor_ns
+        stop = self.stop_ns
+        # ---- milestones.jsonl (milestones + separate observation events, atomic) ----
+        lines = []
+        for mid in [f"S{i:02d}" for i in range(16)]:
+            lines.append(json.dumps({"record_type": "milestone", **ms[mid]}, ensure_ascii=False))
+        observations = self.collect_observations()
+        for o in observations:
+            lines.append(json.dumps({"record_type": "observation", **o}, ensure_ascii=False))
+        atomic_write_text(rd / RUN_FILES["milestones"], "\n".join(lines) + ("\n" if lines else ""))
+        # ---- native_hotspots.json ----
+        self._wj(rd / RUN_FILES["native_hotspots"], self.build_native_hotspots_payload())
+        # ---- thread_waits.json ----
+        self._wj(rd / RUN_FILES["thread_waits"], self.build_thread_waits_payload())
+        # ---- file_activity.json / asset_activity.json ----
+        self._wj(rd / RUN_FILES["file_activity"], self.build_file_activity_payload())
+        self._wj(rd / RUN_FILES["asset_activity"], self.build_asset_activity_payload())
         # ---- frame_timeline.json ----
         ft = {
             "available": self.window_analysis.get("available", False),
@@ -1368,18 +1476,27 @@ class StartupAnalyzer:
         blk = [w for w in self.etw_threads.get("blocking_functions", [])]
         total_blocked = 0.0
         for b in blk[:15]:
-            ms_val = b["blocked_ms"]
-            total_blocked += ms_val
+            ms_total = b["blocked_ms"]
+            main_ms = float(b.get("main_thread_blocked_ms") or 0.0)
+            max_ms = float(b.get("max_thread_blocked_ms") or ms_total)
+            # Wall-time attribution must not sum concurrent threads: use the main
+            # thread's blocked time when present, else the single most-blocked thread.
+            measure = main_ms if main_ms > 0 else max_ms
+            total_blocked += ms_total
             cands.append({
                 "id": f"blocked_{b['function']}", "category": "thread_blocking",
-                "title": f"Main/worker thread blocked in {b['function']} (n={b['blocked_count']})",
-                "measured_contribution_ms": round(ms_val, 3), "confidence": "inferred_from_etw_waits",
-                "potential_savings_ms": {"low": 0.0, "high": round(ms_val, 3),
-                                          "basis": "upper bound if the entire observed blocked time were eliminated"},
+                "title": (("Main-thread" if main_ms > 0 else "Worker-thread (max single thread)")
+                          + f" blocked in {b['function']} (n={b['blocked_count']}, total across threads {ms_total} ms)"),
+                "measured_contribution_ms": round(measure, 3), "confidence": "inferred_from_etw_waits",
+                "potential_savings_ms": {"low": 0.0, "high": round(measure, 3),
+                                          "basis": "main-thread blocked ms (or max single-thread blocked ms when no main-thread wait); "
+                                                   "upper bound if that wait were eliminated, not a sum across concurrent threads"},
                 "deferrable": "unknown", "dependencies": b.get("wait_reasons"),
                 "implementation_risk": "unknown_high", "overlap_group": "thread_blocked_time",
                 "evidence_refs": ["thread_waits.json", "thread_dependencies.json"],
-                "evidence": f"wait_reasons={b.get('wait_reasons')}, threads={b.get('threads')[:3]}",
+                "evidence": (f"wait_reasons={b.get('wait_reasons')}, main_thread_blocked_ms={main_ms}, "
+                             f"max_thread_blocked_ms={max_ms}, total_across_threads_ms={ms_total}, "
+                             f"top_threads={b.get('threads_by_blocked_ms') or b.get('threads')[:3]}"),
             })
         # UE4SS startup window + per-mod gaps
         u = self.ue4ss
@@ -1507,7 +1624,11 @@ class StartupAnalyzer:
 
     def _wj(self, path: Path, obj):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
 
     # -- static helpers for report ---------------------------------------
     def s00_resolved(self):
@@ -1555,7 +1676,7 @@ class StartupAnalyzer:
                                  "first_ms": self.rel_ms(f.get("first_ns")),
                                  "note": "read duration not directly observable from FileIO events"})
         gaps = []
-        if not self.etw_events:
+        if not self.has_etw_events:
             gaps.append("ETW events unavailable: " + str((self.manifest.get("capture", {}).get("wpr") or {}).get("skipped_reason")
                                                            or (self.manifest.get("capture", {}).get("etw_extract") or {}).get("error")
                                                            or "no extracted events"))
@@ -1873,9 +1994,9 @@ class StartupAnalyzer:
         ms = self.milestones
         observations = self.collect_observations()
         report = self.generate_report(summary)
-        (rd / RUN_FILES["report"]).write_text(report, encoding="utf-8")
-        (bdir / BUNDLE_FILES["report"]).write_text(report, encoding="utf-8")
-        (bdir / BUNDLE_FILES["summary"]).write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        atomic_write_text(rd / RUN_FILES["report"], report)
+        atomic_write_text(bdir / BUNDLE_FILES["report"], report)
+        self._wj(bdir / BUNDLE_FILES["summary"], summary)
         # startup_timeline.json
         timeline = {
             "schema_version": 1, "anchor_s00": summary["anchor_s00"], "stop_utc_ns": self.stop_ns,
@@ -1884,7 +2005,7 @@ class StartupAnalyzer:
             "phases": [{"name": n, "start_ms": self.rel_ms(a), "end_ms": self.rel_ms(b), "duration_ms": round((b - a) / 1e6, 3)}
                        for n, a, b in self.phase_list],
         }
-        (bdir / BUNDLE_FILES["startup_timeline"]).write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["startup_timeline"], timeline)
         # hotspot_functions.json + hotspot_stacks.json
         top_n = 80
         hf = {
@@ -1896,7 +2017,7 @@ class StartupAnalyzer:
             "estimated_cpu_ms_used": self.etw_samples.get("estimated_cpu_ms_used"),
             "functions": self.etw_samples["functions"][:top_n],
         }
-        (bdir / BUNDLE_FILES["hotspot_functions"]).write_text(json.dumps(hf, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["hotspot_functions"], hf)
         hs = {
             "note": "Representative resolved stacks for top functions (leaf first) and bounded raw stack records (absolute addresses); "
                     "address-to-RVA resolution uses images valid at event time",
@@ -1907,7 +2028,7 @@ class StartupAnalyzer:
             "raw_stack_records_sample": self.etw_samples.get("stack_records", [])[:120],
             "unresolved_leaf_samples": self.etw_samples.get("leaf_unresolved_samples"),
         }
-        (bdir / BUNDLE_FILES["hotspot_stacks"]).write_text(json.dumps(hs, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["hotspot_stacks"], hs)
         # blocking_functions.json
         bf = {
             "source": "etw_cswitch_and_readythread",
@@ -1919,7 +2040,7 @@ class StartupAnalyzer:
             "phase_accounting_main_thread": self.etw_threads.get("main_thread_phases_ms", {}),
             "limitations": self.etw_threads.get("limitations", []),
         }
-        (bdir / BUNDLE_FILES["blocking_functions"]).write_text(json.dumps(bf, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["blocking_functions"], bf)
         # thread_dependencies.json
         td = {
             "main_thread_identification": self.main_thread_evidence,
@@ -1932,7 +2053,7 @@ class StartupAnalyzer:
                 "Waker attribution assumes the CPU's running thread at the ReadyThread timestamp is the waker"
             ],
         }
-        (bdir / BUNDLE_FILES["thread_dependencies"]).write_text(json.dumps(td, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["thread_dependencies"], td)
         # repeated_io.json
         ri = {
             "summary": self.etw_files.get("summary"),
@@ -1945,7 +2066,7 @@ class StartupAnalyzer:
             "hard_faults": self.etw_files.get("hard_faults"),
             "limitations": self.etw_files.get("limitations", []),
         }
-        (bdir / BUNDLE_FILES["repeated_io"]).write_text(json.dumps(ri, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["repeated_io"], ri)
         # resident_data_candidates.json
         data_events = [e for e in self.probe.get("object_first_seen", []) if (e.get("data") or {}).get("group") == "data"]
         rdc = {
@@ -1970,7 +2091,7 @@ class StartupAnalyzer:
                 "No UObject enumeration or SDK parsing is performed during startup",
             ],
         }
-        (bdir / BUNDLE_FILES["resident_data_candidates"]).write_text(json.dumps(rdc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["resident_data_candidates"], rdc)
         # milestone_evidence.json
         me = {
             "anchor": summary["anchor_s00"],
@@ -1987,10 +2108,10 @@ class StartupAnalyzer:
                 "GPU presentation does not prove a non-black frame",
             ],
         }
-        (bdir / BUNDLE_FILES["milestone_evidence"]).write_text(json.dumps(me, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["milestone_evidence"], me)
         # reverse_engineering_targets.json
         ret = self.build_re_targets()
-        (bdir / BUNDLE_FILES["reverse_engineering_targets"]).write_text(json.dumps(ret, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._wj(bdir / BUNDLE_FILES["reverse_engineering_targets"], ret)
 
     def build_re_targets(self):
         targets = []
@@ -1998,7 +2119,8 @@ class StartupAnalyzer:
         for b in self.etw_threads.get("blocking_functions", []):
             blocking_by_key[b["function"]] = b
         for f in self.etw_samples.get("functions", [])[:60]:
-            if not f.get("function_rva") and f.get("module") != (os.path.basename(self.exe_path or "").lower()):
+            if not f.get("function_rva") and "module_level" in f.get("label", ""):
+                # module-wide fallback without PE bounds is not an actionable function target
                 continue
             if f.get("inclusive_samples", 0) <= 0 and f.get("exclusive_samples", 0) <= 0:
                 continue
@@ -2025,6 +2147,8 @@ class StartupAnalyzer:
                 "common_callers": f.get("common_callers"), "common_callees": f.get("common_callees"),
                 "representative_stacks": f.get("representative_stacks", [])[:3],
                 "blocking": ({"blocked_count": blk["blocked_count"], "blocked_ms": blk["blocked_ms"],
+                              "main_thread_blocked_ms": blk.get("main_thread_blocked_ms"),
+                              "max_thread_blocked_ms": blk.get("max_thread_blocked_ms"),
                               "wait_reasons": blk.get("wait_reasons")} if blk else None),
                 "related_file_ops_note": {
                     "correlated_threads": tids,
@@ -2077,63 +2201,155 @@ class StartupAnalyzer:
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
-def analyze_run(run_dir: str | os.PathLike, disassemble: int = 0, quiet: bool = False) -> dict:
+def analyze_run(run_dir: str | os.PathLike, disassemble: int = 0, quiet: bool = False,
+                progress: Progress | None = None) -> dict:
     run_dir = Path(run_dir).resolve()
     t0 = time.perf_counter()
-    a = StartupAnalyzer(run_dir, disassemble=disassemble)
-    a.compute_anchors()
-    w_sum = a.window_summary
-    a.window_analysis = analyze_window(a.window_timeline, w_sum, a.manifest)
-    a.gpu = analyze_gpu(a.etw_events, a.pid)
-    a.analyze_process_samples()
-    a.analyze_thread_cpu_samples(a.window_analysis)
-    a.analyze_ue4ss_and_probe()
-    # preliminary main thread (window owner + thread CPU samples); ETW samples refine later
-    a.identify_main_thread(a.window_analysis, None)
-    a.resolve_milestones(a.window_analysis, a.gpu)
-    # ETW native analysis needs phases from milestones; re-run thread cpu sampling? process analysis already used
-    # the coarse phase list; recompute process analysis now with final phases.
-    a.analyze_process_samples()
-    a.analyze_etw_native()
-    # refine main-thread identification using ETW samples and regenerate thread accounting with the final tid
-    a.identify_main_thread(a.window_analysis, a.etw_samples)
-    if a.main_thread is not None and a.etw_threads.get("available"):
-        a.etw_threads = analyze_threads(a.etw_events, a.pid, a.main_thread, a.phase_list,
-                                        a.start_ns, a.stop_ns, a.registry)
-    a.build_metrics()
-    a.mod_startup = a.build_mod_startup()
-    a.write_outputs()
-    a.build_critical_path_and_candidates()
-    # rebuild mod_startup now that rel_ms is fine (unchanged) and write summary/report/bundle
-    summary = a.build_summary()
-    a.write_bundle_and_reports(summary)
-    atomic_write_json(run_dir / RUN_FILES["summary"], summary)
-    # critical_path already written before candidates? write again with final
-    a._wj(run_dir / RUN_FILES["critical_path"], a.critical_path)
-    summary["analysis_seconds"] = round(time.perf_counter() - t0, 2)
-    if not quiet:
-        print(f"analyzed {run_dir.name}: status={summary['status']} unresolved={len(summary['unresolved'])} "
-              f"({summary['analysis_seconds']}s)")
-    return summary
+    pg = progress or Progress(run_dir / RUN_FILES.get("progress", "analysis_progress.json"), quiet=quiet)
+    try:
+        a = StartupAnalyzer(run_dir, disassemble=disassemble)
+        # 1) event ingestion: stream JSONL once into compact columns.
+        if a.etw_path.exists():
+            try:
+                total_bytes = a.etw_path.stat().st_size
+            except OSError:
+                total_bytes = None
+            pg.begin("event_ingestion", total=total_bytes, unit="bytes")
+            a.etw_dataset = ingest_jsonl(a.etw_path, a.pid, progress=pg)
+            pg.end("event_ingestion", events=a.etw_dataset.total_events,
+                   extra={"invalid_lines": a.etw_dataset.invalid_lines,
+                          "source_mb": round(a.etw_dataset.source_bytes / 1048576.0, 1)})
+        else:
+            a.etw_dataset = EtwDataset()
+            pg.begin("event_ingestion", total=0, unit="bytes")
+            pg.end("event_ingestion", events=0, extra={"note": "etw_events.jsonl not present"})
+
+        # 2) process/image mapping: build indexed span registry (PE parsed lazily).
+        pg.begin("process_and_image_mapping", total=len(a.etw_dataset.images), unit="images")
+        registry = a.get_registry()
+        pg.end("process_and_image_mapping", events=len(a.etw_dataset.images),
+               extra={"spans": len(registry._spans), "image_times": len(registry._image_times),
+                      "pe_cached": len(registry._pe_cache)})
+
+        a.compute_anchors()
+        a.window_analysis = analyze_window(a.window_timeline, a.window_summary, a.manifest)
+        a.gpu = analyze_gpu(a.etw_dataset, a.pid)
+        a.analyze_process_samples()
+        a.analyze_thread_cpu_samples(a.window_analysis)
+        a.analyze_ue4ss_and_probe()
+        # Preliminary main thread from window owner + thread CPU samples.
+        a.identify_main_thread(a.window_analysis, None)
+
+        # 3) milestone correlation (probe + log + window + image/file evidence).
+        pg.begin("milestone_correlation", total=len(a.etw_dataset.images) + len(a.probe_events), unit="items")
+        a.resolve_milestones(a.window_analysis, a.gpu)
+        resolved_milestones = sum(1 for m in a.milestones.values() if m.get("status") == "resolved")
+        pg.end("milestone_correlation", events=len(a.etw_dataset.images) + len(a.probe_events),
+               extra={"resolved_milestones": resolved_milestones, "phases": len(a.phase_list)})
+        # Recompute process phase utilization now that final phases exist.
+        a.analyze_process_samples()
+
+        # 4-7) native stack aggregation, thread accounting, wait dependencies, files.
+        a.analyze_etw_native(progress=pg)
+        # Main-thread identification was refined inside analyze_etw_native using ETW
+        # samples before thread accounting; state-machine output already covers all threads.
+        a.reselect_main_thread_accounting(a.main_thread)
+
+        pg.begin("critical_path_construction")
+        a.build_metrics()
+        a.mod_startup = a.build_mod_startup()
+        a.write_outputs()
+        a.build_critical_path_and_candidates()
+        pg.end("critical_path_construction", extra={"candidates": len(a.candidates)})
+
+        # 8) reports and bundle (all writes atomic).
+        pg.begin("report_generation", extra={"bundle_files": len(BUNDLE_FILES)})
+        summary = a.build_summary()
+        perf = pg.performance()
+        perf["target_seconds"] = 120
+        summary["analysis_performance"] = perf
+        summary["analysis_performance_stages_note"] = (
+            "event_ingestion streams etw_events.jsonl once; no ETL re-extraction or game relaunch")
+        a.write_bundle_and_reports(summary)
+        atomic_write_json(run_dir / RUN_FILES["summary"], summary)
+        a._wj(run_dir / RUN_FILES["critical_path"], a.critical_path)
+        pg.end("report_generation", extra={"bundle_files": len(BUNDLE_FILES)})
+        pg.finish()
+        total_actual = round(time.perf_counter() - t0, 2)
+        summary["analysis_seconds"] = total_actual
+        summary["analysis_performance"].update(pg.performance())
+        summary["analysis_performance"]["total_analysis_seconds"] = total_actual
+        summary["analysis_performance"]["met_120s_target"] = bool(total_actual <= 120.0)
+        atomic_write_json(run_dir / RUN_FILES["summary"], summary)
+        a._wj(run_dir / "analysis_bundle" / BUNDLE_FILES["summary"], summary)
+        summary["analysis_seconds"] = total_actual
+        if not quiet:
+            perf_s = summary["analysis_performance"]
+            print(f"analyzed {run_dir.name}: status={summary['status']} unresolved={len(summary['unresolved'])} "
+                  f"({total_actual}s, peak_rss={perf_s.get('peak_rss_mb')}MiB, met_120s={perf_s.get('met_120s_target')})")
+        return summary
+    except Exception as e:
+        pg.fail(f"{type(e).__name__}: {e}")
+        raise
+
+
+def atomic_write_text(path: Path, text: str):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
 def atomic_write_json(path: Path, obj):
     path = Path(path)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+
+def find_latest_run(root: Path) -> Path | None:
+    if not root.is_dir():
+        return None
+    cands = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        marker = d / RUN_FILES["etw_events"]
+        if not marker.exists():
+            marker = d / RUN_FILES["manifest"]
+        if marker.exists():
+            cands.append((marker.stat().st_mtime, d))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (x[0], x[1].name), reverse=True)
+    return cands[0][1]
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Analyze a RebirthStartupProbe capture run")
-    p.add_argument("--run", required=True, help="capture run directory")
+    p = argparse.ArgumentParser(description="Analyze a RebirthStartupProbe capture run offline (no elevation required)")
+    p.add_argument("--run", default=None, help="capture run directory")
+    p.add_argument("--latest", action="store_true", help="analyze the newest capture run under captures/startup")
+    p.add_argument("--captures-root", default=None, help="root used by --latest (default: <repo>/captures/startup)")
     p.add_argument("--disassemble", type=int, default=0, help="optional bounded disassembly count for top RE targets (default off)")
     p.add_argument("--quiet", action="store_true")
     a = p.parse_args(argv)
-    s = analyze_run(a.run, disassemble=a.disassemble, quiet=a.quiet)
+    if a.run:
+        run_dir = Path(a.run).resolve()
+    else:
+        root = Path(a.captures_root).resolve() if a.captures_root else (Path(__file__).resolve().parents[2] / "captures" / "startup")
+        run_dir = find_latest_run(root)
+        if run_dir is None:
+            print(f"No capture run with manifest/etw_events found under {root}")
+            return 2
+        if not a.quiet:
+            print(f"[startup-analysis] latest run: {run_dir}", flush=True)
+    if not run_dir.is_dir() or not (run_dir / RUN_FILES["manifest"]).exists():
+        print(f"Not a capture run directory: {run_dir}")
+        return 2
+    s = analyze_run(run_dir, disassemble=a.disassemble, quiet=a.quiet)
     print(f"Run: {s['run_id']} status={s['status']}")
-    print(f"Report: {Path(a.run) / RUN_FILES['report']}")
-    print(f"Bundle: {Path(a.run) / 'analysis_bundle'}")
+    print(f"Report: {run_dir / RUN_FILES['report']}")
+    print(f"Bundle: {run_dir / 'analysis_bundle'}")
     return 0
 
 

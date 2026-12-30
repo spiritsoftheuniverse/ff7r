@@ -58,9 +58,20 @@ Common options:
 .\STARTUP_CAPTURE.ps1 -ManualMarkerFile C:\temp\menu_ready.flag
 .\STARTUP_CAPTURE.ps1 -DryRun -NoElevate       # validate profile/preflight only
 
+# Offline re-analysis of existing captured evidence (no elevation, no capture repeat)
+.\STARTUP_ANALYZE.ps1 -Latest
+.\STARTUP_ANALYZE.ps1 -RunDir .\captures\startup\<run_id>
+.\STARTUP_ANALYZE.ps1 .\captures\startup\<run_id> -Quiet
+
 # Compare runs (>= 3 comparable runs per group before conclusions)
 .\STARTUP_COMPARE.ps1 --runs .\captures\startup\runA .\captures\startup\runB .\captures\startup\runC
 ```
+
+`STARTUP_ANALYZE.ps1` reuses the existing `etw_events.jsonl`, manifest, probe,
+window, process/thread sample and UE4SS log files. It never relaunches Rebirth,
+never re-extracts the ETL, and needs no elevation. It prints stage progress
+(elapsed, processed/total, stage ETA where measurable) and atomically writes
+`analysis_progress.json` plus intermediate/complete reports.
 
 **Manual completion marker.** With the probe active, the launcher auto-stops
 once the probe reports a menu object stable and the screen has ~1 s of stable
@@ -350,6 +361,74 @@ and baseline→comparison deltas, and marks groups/runs with insufficient eviden
 
 ---
 
+## Offline analyzer performance architecture
+
+The original analyzer loaded every ETW JSON event into Python dicts and resolved
+each context-switch stack and each hotspot representative stack in repeated full
+passes. On a 2.2-million-event elevated capture this accumulated ~614 s CPU and
+~4.8 GB working set. The corrected analyzer (`tools/startup/etw_stream.py`,
+`tools/startup/etw_analysis.py`, `tools/startup/analyze_startup.py`,
+`tools/startup/progress.py`) is designed around one streaming pass and indexed
+lookups:
+
+- **Streaming JSONL ingestion** (one pass): only relevant event fields are kept.
+  Samples and blocked-switch stacks go into flat `array('Q')` pools with
+  offset/length columns; cswitch/ready events are columnar numeric arrays; GPU
+  events are filtered to presentation-named entries plus aggregate counts;
+  process start, thread and image-load indexes and file-object/file-key identity
+  maps are built as the stream is read. Full parsed event dicts are never retained.
+- **Image mapping index**: spans are sorted by base address with a prefix-max-end
+  range index; lookup is a binary search plus a small bounded overlap walk.
+  Resolution results are cached per (span, load-time, RVA). PE files are parsed
+  lazily for target-process modules and raw file bytes are released after
+  extracting sections and `.pdata` function bounds, keeping memory bounded.
+- **Native stack aggregation** (O(N) + O(U·D) resolution): sampled stack bytes are
+  resolved once per (stack signature, image-load epoch) and reused across samples.
+  Function aggregation, caller/callee counters and up to three representative
+  stacks per function are collected in the same single pass; there is no second
+  full pass for representative stacks. Addresses in executable sections without
+  `.pdata` entries become `module!nopdata_0xRVA` leaf buckets rather than one
+  module-wide bucket.
+- **Thread accounting** is a single chronological merge/state machine over the
+  cswitch and ready arrays. Per-thread running/ready/blocked/unknown time and
+  per-phase totals are accumulated as intervals close (no interval list retained).
+  Wait stacks are aggregated as raw signature bytes during the pass; only the top
+  signatures (main-thread signatures first, then by total blocked time) and top
+  main-thread/global waits are resolved afterwards. Wake dependencies are recorded
+  online using the CPU-running thread at ReadyThread time. Wait functions use the
+  first resolved user-mode frame below the kernel transition; kernel-only stacks
+  remain counted as unresolved evidence.
+- **File/disk analysis** pairs operations through `file_object`/`file_key` indexes,
+  uses indexed repeat counters and excludes the profiler's own WPR collector ETL
+  and capture outputs from game disk attribution.
+- **Progress and partial results**: stages report elapsed time, processed/total
+  counts and stage ETA where measurable; `analysis_progress.json` is atomically
+  updated; `native_hotspots.json`, `thread_waits.json`, `file_activity.json` and
+  `asset_activity.json` are written atomically as their stages complete, and all
+  final JSON/JSONL/Markdown outputs use temp-file + replace writes. A failed later
+  stage leaves earlier reports usable.
+- **Summary performance record**: `summary.json` includes `analysis_performance`
+  (stage seconds, processed counts, peak RSS, 120 s target flag and measured total).
+
+Measured on the stored elevated capture (`20261230-012826-624692`: 2,201,968 ETW
+events, 888,760,931-byte `etw_events.jsonl`, zero lost events) on the local
+i7-5960X / 32 GB machine via `.\STARTUP_ANALYZE.ps1 -Latest`:
+
+| Stage | Seconds | Notes |
+|---|---:|---|
+| event ingestion | ~27.5 | 2,201,968 events; peak RSS ~168 MiB after ingesting |
+| process/image mapping | ~0.01 | 423 spans, 852 image-load timestamps |
+| milestone correlation | ~0.8 | 882 evidence items |
+| native stack aggregation | ~13.0 | 118,143 samples; 53,625 unique stack signatures; 13,139 function buckets |
+| thread accounting | ~5.8 | 1,265,020 cswitch+ready events; 152 threads |
+| wait dependency analysis | ~0.6 | 2,500 of 35,992 wait signatures resolved (main-thread first) |
+| file/disk analysis | ~0.2 | 4,351 creates + 21,610 read/write + 20,989 disk events |
+| critical path + report generation | ~0.3 | 47 candidates, full bundle |
+
+Total analysis time was **~48.6–49.9 s** wall (well under the 120 s target) with
+**~522 MiB peak RSS**, versus ~614 s CPU / ~4.8 GB before. These numbers are from
+the actual stored run; they are not extrapolated.
+
 ## Build and test (local only; no GitHub Actions)
 
 ```powershell
@@ -381,13 +460,17 @@ Deploy/uninstall the probe manually when needed:
   records `not_elevated`; native CPU hotspots, CSwitch/ReadyThread accounting,
   file/disk IO, hard faults and GPU Present events are then unavailable. The
   report explicitly lists these as unresolved.
-* **Native hotspot extraction** was compiled and validated against a real
-  TraceEvent conversion (manifest-provider ETL) and synthetic event fixtures, but
-  kernel `SampledProfile`/`CSwitch` stack extraction from a real Rebirth ETL
-  requires an elevated live capture to validate end-to-end.
+* **Native hotspot extraction** is validated end-to-end on the real elevated
+  Rebirth capture (2.2M extracted events; samples with stacks, cswitch/ready
+  state machine, file/disk events and present events).
 * **Function boundaries** are PE exception-directory ranges; other modules are
   parsed only when their file is locally accessible; otherwise module-level
-  aggregation is used. No PDB symbol names are invented.
+  aggregation is used. Executable addresses without `.pdata` bounds are kept as
+  `module!nopdata_0xRVA` leaf buckets. No PDB symbol names are invented.
+* **Wait-stack resolution** covers the top 2,500 distinct wait signatures
+  (main-thread signatures first, then blocked-time order); coverage and
+  unresolved/no-stack wait counts are reported rather than silently dropping
+  evidence. Kernel-only stacks have no user-mode leaf function.
 * **UE4SS log timestamp basis** is chosen by capture-window consistency; the
   clock basis is recorded.
 * **Per-mod attribution** is a log-gap upper bound for Lua/enabled mods; native
@@ -410,12 +493,22 @@ Deploy/uninstall the probe manually when needed:
 
 ## Local validation status (this implementation)
 
-* Unit/scenario tests: `tests/startup` 19 tests pass; full repository suite 98
-  tests pass (2 skipped by existing tests).
+* Unit/scenario/performance tests: `tests/startup` 24 tests pass (including a
+  synthetic 100k+ event dataset with stage-time, memory, correctness and
+  `--latest` checks); full repository suite passes with the same tests
+  (2 pre-existing skips).
 * ETL extractor: builds with .NET 10 / TraceEvent 3.2.8; conversion tested on a
-  real non-kernel system ETL and synthetic JSONL fixtures exercise resolution,
-  function grouping, thread waits, file classes, milestones, candidates, bundle,
-  comparison and degraded/partial modes.
+  real non-kernel system ETL and on the real elevated Rebirth capture
+  (`etw_events.jsonl`, 2.2M events, zero lost events). Synthetic JSONL fixtures
+  and the real capture exercise resolution, function grouping, thread waits,
+  file classes, milestones, candidates, bundle, comparison and degraded/partial
+  modes.
+* Real elevated capture re-analysis: `captures/startup/20261230-012826-624692`
+  (2,201,968 events, `startup.etl` 2.19 GB, `etw_events.jsonl` 888.8 MB) was
+  re-analyzed offline via `STARTUP_ANALYZE.ps1 -Latest` in ~49 s wall / ~522 MiB
+  peak RSS, producing the complete `analysis_bundle/` and packaged as
+  `startup-analysis-elevated.zip`. No relaunch, re-capture or ETL re-extraction
+  was performed.
 * Probe: Lua syntax/logic exercised under Lua 5.4 (Lupa) with a mocked UE4SS API;
   deploy/uninstall tested on a temporary UE4SS root; own-folder ownership checks
   verified.
@@ -432,6 +525,13 @@ Deploy/uninstall the probe manually when needed:
     Because the capture was launched from a background automation shell, the game
     window was never foreground; window pixel evidence from run 2 is flagged with
     occlusion risk and marked inferred.
-* A live elevated run (`.\STARTUP_CAPTURE.ps1` with UAC accepted) is required to
-  validate ETW extraction on Rebirth and produce the first full native hotspot /
-  thread-wait / file-IO baseline.
+* The elevated capture's ETW extraction and offline analysis are now validated on
+  Rebirth data. Real native hotspots (e.g. `ue4ss.dll` and game functions with
+  PE `.pdata` ranges and `nopdata_0xRVA` leaf buckets), thread run/ready/blocked
+  totals summing to the capture window, main-thread wait stacks and file counts
+  matching the extractor metadata were checked. `STARTUP_CAPTURE.ps1` continues
+  to require elevation only for new WPR captures; re-analysis never does.
+* Analyzer evidence wording: `blocked_ms` aggregated across all threads in a
+  blocking-function entry is not wall time; ranked candidates use the main
+  thread's blocked ms (or the single most-blocked thread when there is no main
+  thread wait) and report total/max values separately to avoid double counting.
