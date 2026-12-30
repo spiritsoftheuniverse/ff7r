@@ -77,6 +77,9 @@ class EtwDataset:
         self.process_stop_by_pid: dict[int, int] = {}
         self.thread_start_by_tid: dict[int, int] = {}
         self.thread_stop_by_tid: dict[int, int] = {}
+        # Lifetime-aware thread identities for the target process.  A TID can be
+        # reused after a ThreadStop, so each start/stop pair is its own lifetime.
+        self.thread_lifetimes: list[dict] = []
 
         # Image loads (small; 852 in the real capture).
         self.images: list[dict] = []
@@ -339,7 +342,8 @@ def ingest_jsonl(path: str | os.PathLike, target_pid: int, progress=None) -> Etw
                     continue
                 tid = int(ev.get("tid") or 0)
                 pid = int(ev.get("pid") or 0)
-                rec = {"t_ns": t, "pid": pid, "tid": tid, "op": ev.get("op"), "name": ev.get("name")}
+                rec = {"t_ns": t, "pid": pid, "tid": tid, "op": ev.get("op"), "name": ev.get("name"),
+                       "win32_start": ev.get("win32_start")}
                 ds.threads.append(rec)
                 if ev.get("op") == "start" and tid not in ds.thread_start_by_tid:
                     ds.thread_start_by_tid[tid] = t
@@ -413,4 +417,53 @@ def ingest_jsonl(path: str | os.PathLike, target_pid: int, progress=None) -> Etw
         ds.file_rws.sort(key=lambda r: r["t_ns"])
     if ds.hardfaults and any(b["t_ns"] < a["t_ns"] for a, b in zip(ds.hardfaults, ds.hardfaults[1:])):
         ds.hardfaults.sort(key=lambda r: r["t_ns"])
+    ds.thread_lifetimes = build_thread_lifetimes(ds.threads, target_pid)
     return ds
+
+
+def build_thread_lifetimes(thread_events: list[dict], target_pid: int) -> list[dict]:
+    """Pair ThreadStart/ThreadStop events into lifetime-aware thread identities.
+
+    TIDs are only unique while a thread is alive: Windows can reuse a TID after
+    the previous thread has exited.  We therefore keep one record per lifetime
+    instead of a single first-start/last-stop pair per TID.  A Stop without a
+    matching Start still produces a lifetime with start_ns=None so that callers
+    can at least cap the lifetime at the observed stop.
+    """
+    events = [e for e in thread_events
+              if e.get("pid") == target_pid and e.get("t_ns") is not None and e.get("tid")]
+    events.sort(key=lambda e: e["t_ns"])  # stable: preserves file order on ties
+    open_by_tid: dict[int, dict] = {}
+    lifetimes: list[dict] = []
+    for _order, e in enumerate(events):
+        tid = int(e["tid"])
+        t = int(e["t_ns"])
+        op = e.get("op")
+        if op == "start":
+            prev = open_by_tid.pop(tid, None)
+            if prev is not None:
+                # Missing stop for the previous lifetime: close it at the new
+                # start so time is never attributed across the reuse boundary.
+                prev["stop_ns"] = t
+                prev["stop_observed"] = False
+                prev["closed_by_reuse"] = True
+            life = {"lifetime_id": len(lifetimes), "tid": tid, "pid": target_pid,
+                    "start_ns": t, "stop_ns": None, "start_observed": True,
+                    "stop_observed": False, "win32_start": e.get("win32_start")}
+            lifetimes.append(life)
+            open_by_tid[tid] = life
+        elif op == "stop":
+            life = open_by_tid.pop(tid, None)
+            if life is None:
+                life = {"lifetime_id": len(lifetimes), "tid": tid, "pid": target_pid,
+                        "start_ns": None, "stop_ns": t, "start_observed": False,
+                        "stop_observed": True, "win32_start": e.get("win32_start")}
+                lifetimes.append(life)
+            else:
+                life["stop_ns"] = t
+                life["stop_observed"] = True
+    lifetimes.sort(key=lambda x: ((x["start_ns"] if x["start_ns"] is not None else x["stop_ns"]), x["lifetime_id"]))
+    for i, life in enumerate(lifetimes):
+        life["lifetime_index"] = i
+        life["terminated"] = bool(life.get("stop_observed"))
+    return lifetimes

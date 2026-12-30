@@ -29,7 +29,8 @@ from pathlib import Path
 from .schema import (RUN_FILES, PROBE_VERSION, QPC_FREQ, QpcToUtc, append_jsonl, atomic_write_json,
                      empty_manifest, new_run_id, qpc_now, read_json, read_jsonl, utc_ns_to_iso)
 from . import fingerprint as fp
-from .process_sampler import (ProcessSampler, find_game_processes, process_creation_utc_ns, list_processes)
+from .process_sampler import (ProcessSampler, find_game_processes, process_creation_utc_ns, list_processes,
+                              process_image_path, process_alive, describe_process)
 from .window_observer import WindowObserver
 from . import etw_extract
 
@@ -48,7 +49,69 @@ STOP_TEXT = {
     "process_exit": "game process exited",
     "window_stable_nonblack": "window observer reported stable non-black frames",
     "probe_error": "probe reported an error",
+    "ambiguous_instance": "another Rebirth instance was observed; refusing ambiguous capture",
 }
+
+CAPTURE_MODES = ("full", "etw_only", "etw_process_sampler", "etw_window_observer", "etw_probe")
+
+
+class AmbiguousTargetError(RuntimeError):
+    """Raised when the target process identity cannot be established uniquely."""
+
+
+def resolve_capture_components(args) -> dict:
+    """Map a diagnostic capture mode to independently enabled collector components."""
+    mode = getattr(args, "capture_mode", None) or "full"
+    if mode not in CAPTURE_MODES:
+        raise ValueError(f"unknown capture mode: {mode}")
+    if mode == "full":
+        return {
+            "mode": mode,
+            "etw": not bool(args.no_etw),
+            "process_sampler": True,
+            "window_observer": not bool(args.no_window_observe),
+            "probe": args.probe_configuration in ("auto", "ue4ss"),
+            "window_auto_stop": bool(args.window_auto_stop),
+            "manual_readiness_required": (args.probe_configuration == "external_only"),
+        }
+    if args.no_etw:
+        raise ValueError("capture modes other than 'full' require ETW; remove --no-etw")
+    window_observer = mode in ("etw_window_observer",) and not bool(args.no_window_observe)
+    manual_required = mode in ("etw_only", "etw_process_sampler", "etw_window_observer")
+    if mode == "etw_window_observer" and args.window_auto_stop and window_observer:
+        manual_required = False
+    return {
+        "mode": mode,
+        "etw": True,
+        "process_sampler": mode in ("etw_process_sampler",),
+        "window_observer": window_observer,
+        "probe": mode in ("etw_probe",),
+        "window_auto_stop": bool(args.window_auto_stop) and window_observer,
+        "manual_readiness_required": manual_required,
+    }
+
+
+def _norm_path(p: str | None) -> str:
+    return os.path.normcase(os.path.abspath(p)) if p else ""
+
+
+def _find_ambiguous_instances(exe: Path, target_pid: int | None = None) -> list[dict]:
+    """Other live processes with the same executable name/path (identity ambiguity)."""
+    exe_name = exe.name.lower()
+    exe_path = _norm_path(str(exe))
+    out = []
+    for p in list_processes():
+        if p["name"].lower() != exe_name:
+            continue
+        if target_pid is not None and p["pid"] == target_pid:
+            continue
+        path = process_image_path(p["pid"])
+        # If the image path cannot be read (process exiting/denied) still report
+        # the name match: a same-named live process is ambiguous.
+        if path is not None and _norm_path(path) != exe_path:
+            continue
+        out.append({"pid": p["pid"], "ppid": p["ppid"], "name": p["name"], "image_path": path})
+    return out
 
 _print_lock = threading.Lock()
 _log_file = None
@@ -300,16 +363,184 @@ def window_stable_nonblack(frames: list[dict], min_streak: int = 10) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Target-identity validation across collector components
+# ---------------------------------------------------------------------------
+def collect_identity_checks(run_dir: Path, manifest: dict, components: dict,
+                            sampler, observer, probe_effective: bool) -> dict:
+    """Collect PID identity evidence from every active non-ETW collector."""
+    target_pid = (manifest.get("process") or {}).get("pid")
+    target_creation = (manifest.get("process") or {}).get("creation_time_utc_ns")
+    checks: dict = {}
+    if sampler is not None:
+        pid_ok = int(sampler.pid) == int(target_pid) if target_pid is not None else False
+        creation_ok = (sampler.creation_utc_ns is None or target_creation is None or
+                       int(sampler.creation_utc_ns) == int(target_creation))
+        checks["process_sampler"] = {
+            "active": True, "pid": int(sampler.pid), "pid_matches_target": pid_ok,
+            "creation_time_utc_ns": sampler.creation_utc_ns,
+            "creation_time_matches_target": creation_ok,
+            "samples": sampler.samples,
+            "consistent": bool(pid_ok and creation_ok),
+        }
+    else:
+        checks["process_sampler"] = {"active": False, "status": "disabled"}
+    if observer is not None:
+        summary = read_json(run_dir / "window_observer_summary.json", {}) or {}
+        timeline = read_jsonl(run_dir / RUN_FILES["window_timeline"])
+        owner_pids = set()
+        window_owner_pids = set()
+        mismatches = 0
+        for rec in timeline:
+            if rec.get("cls") == "frame" and rec.get("capture_ok"):
+                op = rec.get("owner_pid")
+                if op is not None:
+                    owner_pids.add(int(op))
+                    if int(op) != int(target_pid):
+                        mismatches += 1
+            elif rec.get("cls") == "window" and isinstance(rec.get("window"), dict):
+                op = rec["window"].get("owner_pid")
+                if op is not None:
+                    window_owner_pids.add(int(op))
+                    if int(op) != int(target_pid):
+                        mismatches += 1
+        summary_mismatch = int(summary.get("owner_pid_mismatches") or 0)
+        mismatches += summary_mismatch
+        pid_ok = (summary.get("pid") == target_pid) and mismatches == 0 and all(p == target_pid for p in owner_pids)
+        if not owner_pids and not window_owner_pids:
+            pid_ok = False
+            note = "no window owner PID evidence captured"
+        else:
+            note = None
+        checks["window_observer"] = {
+            "active": True, "pid": summary.get("pid"), "pid_matches_target": summary.get("pid") == target_pid,
+            "owner_pids_observed": sorted(owner_pids | window_owner_pids),
+            "mismatches": mismatches, "frames_checked": len(owner_pids), "note": note,
+            "consistent": bool(pid_ok),
+        }
+    else:
+        checks["window_observer"] = {"active": False, "status": "disabled"}
+    if probe_effective:
+        pids = set()
+        events = read_jsonl(run_dir / RUN_FILES["probe_events"])
+        for ev in events:
+            if ev.get("pid") is not None:
+                pids.add(int(ev["pid"]))
+        status = read_json(run_dir / RUN_FILES["probe_status"], {}) or {}
+        if isinstance(status, dict) and status.get("pid") is not None:
+            pids.add(int(status["pid"]))
+        consistent = bool(pids) and all(p == target_pid for p in pids)
+        checks["probe"] = {
+            "active": True, "pids_observed": sorted(pids), "events_checked": len(events),
+            "pid_matches_target": (pids == {int(target_pid)}) if target_pid is not None else False,
+            "note": None if pids else "probe outputs contain no PID field",
+            "consistent": consistent,
+        }
+    else:
+        checks["probe"] = {"active": False, "status": "disabled"}
+    active = [k for k, v in checks.items() if isinstance(v, dict) and v.get("active")]
+    inconsistent = [k for k in active if not checks[k].get("consistent")]
+    return {
+        "target_pid": target_pid,
+        "mode": components.get("mode"),
+        "checks": checks,
+        "active_sources": active,
+        "inconsistent_sources": inconsistent,
+        "consistent": not inconsistent,
+        "ambiguous": False,
+    }
+
+
+def augment_identity_with_etw(identity: dict, run_dir: Path, manifest: dict) -> dict:
+    """Add ETW target-PID and multiple-instance checks after extraction."""
+    target_pid = (manifest.get("process") or {}).get("pid")
+    exe_path = (manifest.get("executable") or {}).get("path") or ""
+    exe_name = os.path.basename(exe_path).lower()
+    meta = read_json(run_dir / RUN_FILES["etw_meta"], {}) or {}
+    ev_path = run_dir / RUN_FILES["etw_events"]
+    process_start = False
+    target_stop = None
+    other_instances = []
+    eth = {
+        "active": False, "extract_tool": meta.get("tool"),
+        "target_pid_meta": meta.get("target_pid"),
+        "pid_matches_target": meta.get("target_pid") == target_pid,
+        "target_process_start_observed": False,
+        "other_rebirth_instances": [],
+        "consistent": False,
+    }
+    if ev_path.exists() and meta:
+        eth["active"] = True
+        stop_ns = None
+        for t in read_jsonl(run_dir / RUN_FILES["timestamp"]):
+            if t.get("name") == "stop_triggered":
+                stop_ns = t.get("utc_ns")
+        creation_ns = (manifest.get("process") or {}).get("creation_time_utc_ns") or 0
+        lo = int(creation_ns) - (2_000_000_000 if creation_ns else 0)
+        hi = int(stop_ns) + 2_000_000_000 if stop_ns else 10**30
+        if ev_path.exists():
+            with open(ev_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "process" not in line or "cls" not in line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("cls") != "process":
+                        continue
+                    name = str(ev.get("name") or "").lower()
+                    if name != exe_name:
+                        continue
+                    pid = ev.get("pid")
+                    t = ev.get("utc_ns") or 0
+                    if pid == target_pid:
+                        if ev.get("op") == "start":
+                            process_start = True
+                        elif ev.get("op") == "stop":
+                            target_stop = t
+                    elif lo <= t <= hi:
+                        other_instances.append({"pid": pid, "op": ev.get("op"), "t_ns": t,
+                                                "name": ev.get("name")})
+        eth["target_process_start_observed"] = process_start
+        eth["other_rebirth_instances"] = other_instances[:20]
+        ambiguous = bool(other_instances)
+        eth["consistent"] = bool(eth["pid_matches_target"] and process_start)
+        identity["etw"] = eth
+        identity["active_sources"] = list(identity.get("active_sources") or []) + ["etw"]
+        if ambiguous:
+            identity["ambiguous"] = True
+            identity["ambiguity_reason"] = (f"{len(other_instances)} other process event(s) for "
+                                            f"{exe_name} overlap the capture window")
+        if not eth["consistent"]:
+            identity["inconsistent_sources"] = list(identity.get("inconsistent_sources") or []) + ["etw"]
+    else:
+        identity["etw"] = {"active": False, "status": "unavailable"}
+    identity["consistent"] = not identity.get("inconsistent_sources") and not identity.get("ambiguous")
+    return identity
+
+
+# ---------------------------------------------------------------------------
 # Main capture flow
 # ---------------------------------------------------------------------------
 def capture(args) -> int:
     global _log_file
     out_root = Path(args.out_dir).resolve()
+    try:
+        mode_components = resolve_capture_components(args)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
     run_id = args.run_id or new_run_id()
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     _log_file = open(run_dir / RUN_FILES["launcher_log"], "w", encoding="utf-8", newline="\n")
     manifest = empty_manifest(run_id)
+    manifest["capture_mode"] = {
+        "selected": mode_components["mode"],
+        "components": {k: v for k, v in mode_components.items() if k not in ("mode", "manual_readiness_required")},
+        "manual_readiness_required": bool(mode_components["manual_readiness_required"]),
+        "available_modes": list(CAPTURE_MODES),
+    }
     manifest["scenario"]["requested"] = {
         "mod_configuration": args.mod_configuration,
         "cache_condition": args.cache_condition,
@@ -377,16 +608,25 @@ def capture(args) -> int:
     manifest["installed_configuration"] = {"ue4ss": ue4ss, "mods": inv, "actual": actual}
     manifest["capture"] = {
         "probe_version": PROBE_VERSION,
+        "mode": mode_components["mode"],
+        "components": {
+            "etw": mode_components["etw"],
+            "process_sampler": mode_components["process_sampler"],
+            "window_observer": mode_components["window_observer"],
+            "ue4ss_probe": mode_components["probe"],
+            "manual_readiness_required": mode_components["manual_readiness_required"],
+        },
         "elevated": fp.is_admin(),
-        "wpr": {"requested": not args.no_etw, "profile_path": str(WPRP), "profile_name": WPR_PROFILE,
+        "wpr": {"requested": mode_components["etw"], "profile_path": str(WPRP), "profile_name": WPR_PROFILE,
                 "owned_session": False, "started": False},
-        "process_sampler_interval_ms": args.process_interval_ms,
-        "thread_sampler_interval_ms": args.thread_interval_ms,
-        "window_observer": {"enabled": not args.no_window_observe, "interval_ms": args.window_interval_ms,
+        "process_sampler_interval_ms": args.process_interval_ms if mode_components["process_sampler"] else None,
+        "thread_sampler_interval_ms": args.thread_interval_ms if mode_components["process_sampler"] else None,
+        "window_observer": {"enabled": mode_components["window_observer"], "interval_ms": args.window_interval_ms,
                             "keep_thumbnails": bool(args.keep_thumbnails)},
         "manual_marker_file": args.manual_marker_file,
-        "auto_stop_kinds": ["probe_menu_object_stable", "user_observed", "timeout",
-                            "window_stable_nonblack" if args.window_auto_stop else "window_stable_nonblack(disabled)"],
+        "auto_stop_kinds": [("probe_menu_object_stable" if mode_components["probe"] else "probe_menu_object_stable(disabled)"),
+                            "user_observed", "timeout",
+                            "window_stable_nonblack" if mode_components["window_auto_stop"] else "window_stable_nonblack(disabled)"],
         "timeout_s": args.timeout,
         "launch_mode": args.launch_mode,
     }
@@ -406,8 +646,10 @@ def capture(args) -> int:
     # ---------------- probe deployment ----------------
     probe_preexisting = bool(actual.get("probe_installed"))
     probe_deployed_now = False
-    probe_requested = (args.probe_configuration == "ue4ss" or
-                       (args.probe_configuration == "auto" and actual.get("ue4ss_present")))
+    probe_requested = bool(mode_components["probe"]) and bool(actual.get("ue4ss_present"))
+    if mode_components["probe"] and not actual.get("ue4ss_present"):
+        errors.append("UE4SS not detected; probe mode falls back to external_only")
+        say("WARNING: UE4SS not detected; probe mode falls back to external_only")
     if probe_requested and actual.get("ue4ss_present"):
         say("Refreshing RebirthStartupProbe mod for this run (owned folder only)...")
         dep = deploy_probe(run_dir, run_id, exe, Path(ue4ss["root"]), args.timeout)
@@ -423,20 +665,19 @@ def capture(args) -> int:
         else:
             errors.append("probe deploy failed; continuing external-only")
             say("WARNING: probe deploy failed; continuing external-only")
-    elif args.probe_configuration == "ue4ss" and not actual.get("ue4ss_present"):
-        errors.append("UE4SS not detected; probe configuration falls back to external_only")
-        say("WARNING: UE4SS not detected; continuing external-only")
     save_manifest()
-    probe_effective = manifest["installed_configuration"]["actual"]["probe_configuration_effective"] == "external_plus_ue4ss"
+    probe_effective = (probe_deployed_now and
+                       manifest["installed_configuration"]["actual"]["probe_configuration_effective"] == "external_plus_ue4ss")
     if not probe_effective:
-        # Remove stale probe status/output from a previous run if the mod is still installed.
+        # Probe disabled for this diagnostic mode / unavailable; do not consume
+        # stale probe outputs from a previous run.
         pass
 
     # ---------------- pre-launch ETW / coordinators ----------------
     wpr_info = manifest["capture"]["wpr"]
     wpr_started = False
     wpr_skip_reason = None
-    if args.no_etw:
+    if not mode_components["etw"]:
         wpr_skip_reason = "disabled_by_option"
     else:
         valid, detail = wpr_profile_valid()
@@ -482,11 +723,14 @@ def capture(args) -> int:
     window_thread = None
     frame_thread = None
     wpr_stopped = False
+    identity = None
     t_launch = time.perf_counter()
 
     try:
         # ---------------- launch ----------------
         ts("launch_dispatch_begin", method=args.launch_mode, note="launch request issued; NOT process creation")
+        proc = None
+        launched_pid = None
         if args.launch_mode == "steam":
             try:
                 os.startfile(args.steam_uri)
@@ -496,19 +740,21 @@ def capture(args) -> int:
                 raise
         else:
             proc = subprocess.Popen([str(exe)], cwd=str(exe_dir))
+            launched_pid = proc.pid
             launch_rec = ts("launch_dispatched", method="direct_exe", exe=str(exe), launcher_child_pid=proc.pid)
         manifest["launch"] = {"method": args.launch_mode, "dispatched": launch_rec,
+                              "launcher_child_pid": launched_pid,
                               "note": "launch dispatch time is not process creation time"}
 
-        # ---------------- find process ----------------
+        # ---------------- find process (unique, identity-checked) ----------------
         say("Waiting for Rebirth process (ff7rebirth_.exe)...")
         deadline_find = time.perf_counter() + 90
+        found = []
         while time.perf_counter() < deadline_find:
             found = find_game_processes(exe.name)
             if found:
-                process_pid = found[0]["pid"]
                 break
-            if args.launch_mode == "direct" and proc.poll() is not None and proc.returncode not in (0, None):
+            if args.launch_mode == "direct" and proc is not None and proc.poll() is not None and proc.returncode not in (0, None):
                 # Direct launch exited immediately; try Steam once as a fallback.
                 errors.append(f"direct launch exited early with code {proc.returncode}; trying Steam launch")
                 say(f"Direct launch exited early ({proc.returncode}); falling back to Steam launch")
@@ -518,42 +764,63 @@ def capture(args) -> int:
                     errors.append(f"steam fallback failed: {e}")
                 break
             time.sleep(0.02)
-        if process_pid is None and args.launch_mode == "direct":
+        if not found and args.launch_mode == "direct":
             deadline_find = time.perf_counter() + 30
             while time.perf_counter() < deadline_find:
                 found = find_game_processes(exe.name)
                 if found:
-                    process_pid = found[0]["pid"]
                     break
                 time.sleep(0.03)
-        if process_pid is None:
+        if not found:
             raise RuntimeError("Rebirth process was not observed within the launch timeout")
+        if len(found) > 1:
+            raise AmbiguousTargetError(
+                "multiple Rebirth processes observed at discovery: " +
+                ", ".join(f"pid={p['pid']} ppid={p['ppid']}" for p in found))
+        process_pid = int(found[0]["pid"])
+        if launched_pid is not None and process_pid != launched_pid:
+            if process_alive(launched_pid):
+                raise AmbiguousTargetError(
+                    f"launched child pid={launched_pid} is still alive but candidate target is pid={process_pid}")
+        image_path = process_image_path(process_pid)
+        if image_path is not None and _norm_path(image_path) != _norm_path(str(exe)):
+            raise AmbiguousTargetError(
+                f"candidate pid={process_pid} image path mismatch: {image_path!r} != {str(exe)!r}")
         found_qpc = qpc_now()
         creation_ns = process_creation_utc_ns(process_pid)
         ts("process_observed", pid=process_pid, process_creation_utc_ns=creation_ns,
            poll_uncertainty_ms=30, note="first launcher poll that saw the process; NOT exact creation time")
+        ppid = found[0].get("ppid")
         manifest["process"] = {
             "pid": process_pid,
+            "ppid": ppid,
+            "image_path": image_path,
             "creation_time_utc_ns": creation_ns,
             "creation_time_utc": utc_ns_to_iso(creation_ns),
             "creation_source": "GetProcessTimes(CreationTime) (15.6 ms resolution on Windows)",
             "first_observed_utc_ns": clock.to_utc_ns(found_qpc),
             "first_observed_poll_uncertainty_ms": 30,
-            "process_name": "ff7rebirth_.exe",
+            "process_name": exe.name,
+            "launcher_child_pid": launched_pid,
+            "launch_method": args.launch_mode,
         }
         manifest["launch"]["launcher_process_tree_hint"] = [
             {"pid": p["pid"], "ppid": p["ppid"], "name": p["name"]} for p in list_processes()
-            if p["name"].lower() in ("steam.exe", "steamwebhelper.exe", "ff7rebirth_.exe")
-        ][:20]
+            if p["name"].lower() in ("steam.exe", "steamwebhelper.exe", "ff7rebirth_.exe", "ff7rebirth.exe")
+            or p["pid"] == process_pid or p["pid"] == (launched_pid or -1) or p["pid"] == (ppid or -1)
+        ][:40]
+        manifest["launch"]["target_identity_at_discovery"] = describe_process(process_pid, exe.name)
         save_manifest()
-        say(f"Process observed: pid={process_pid}, created {manifest['process']['creation_time_utc']}")
-        ts("collectors_starting", pid=process_pid)
+        say(f"Process observed: pid={process_pid}, created {manifest['process']['creation_time_utc']}, path={image_path}")
+        ts("collectors_starting", pid=process_pid, mode=mode_components["mode"],
+           components={k: mode_components[k] for k in ("etw", "process_sampler", "window_observer", "probe")})
 
-        sampler = ProcessSampler(process_pid, run_dir / RUN_FILES["process_samples"],
-                                 run_dir / RUN_FILES["thread_samples"], clock,
-                                 interval_ms=args.process_interval_ms, thread_interval_ms=args.thread_interval_ms)
-        sampler.start()
-        if not args.no_window_observe:
+        if mode_components["process_sampler"]:
+            sampler = ProcessSampler(process_pid, run_dir / RUN_FILES["process_samples"],
+                                     run_dir / RUN_FILES["thread_samples"], clock,
+                                     interval_ms=args.process_interval_ms, thread_interval_ms=args.thread_interval_ms)
+            sampler.start()
+        if mode_components["window_observer"]:
             thumb_dir = run_dir / "thumbnails" if args.keep_thumbnails else None
             observer = WindowObserver(process_pid, run_dir / RUN_FILES["window_timeline"], clock,
                                       summary_path=run_dir / "window_observer_summary.json",
@@ -582,22 +849,40 @@ def capture(args) -> int:
                 msvcrt = _m
             except Exception:
                 msvcrt = None
-        marker_file = Path(args.manual_marker_file) if args.manual_marker_file else None
+        marker_path = args.manual_marker_file
+        if not marker_path and (mode_components["manual_readiness_required"] or not probe_effective):
+            marker_path = str(run_dir / ".manual_menu_ready_marker")
+        marker_file = Path(marker_path) if marker_path else None
+        if mode_components["manual_readiness_required"]:
+            say(f"Manual readiness marker for mode '{mode_components['mode']}': create file {marker_file} "
+                f"(or press ENTER in this console) when the main menu is visible.")
         last_status_read = 0.0
         window_frames_cache = []
         last_window_read = 0.0
         probe_ready_seen = False
         probe_ready_t = 0.0
+        last_instance_check = 0.0
         stop_frames_required = max(4, int(math.ceil(1.0 / (args.window_interval_ms / 1000.0))) + 1)
         while True:
             elapsed = time.perf_counter() - start_wait
-            alive = bool(find_game_processes(exe.name))
-            if not alive:
-                game_exited = True
-                stop_reason = "process_exit"
-                break
-            # Probe status
             nowt = time.perf_counter()
+            # Target identity / instance checks: target PID must remain alive and
+            # no second Rebirth instance may appear mid-capture.
+            if nowt - last_instance_check >= 0.5:
+                last_instance_check = nowt
+                instances_now = find_game_processes(exe.name)
+                target_seen = any(int(p["pid"]) == int(process_pid) for p in instances_now)
+                if not target_seen:
+                    game_exited = True
+                    stop_reason = "process_exit"
+                    break
+                others = [p for p in instances_now if int(p["pid"]) != int(process_pid)]
+                if others:
+                    ts("ambiguous_instance_observed", target_pid=process_pid,
+                       others=[{"pid": p["pid"], "ppid": p["ppid"]} for p in others])
+                    stop_reason = "ambiguous_instance"
+                    break
+            # Probe status
             if probe_effective and nowt - last_status_read >= 0.2:
                 last_status_read = nowt
                 st = read_json(run_dir / RUN_FILES["probe_status"])
@@ -610,11 +895,11 @@ def capture(args) -> int:
                         probe_ready_seen = True
                         probe_ready_t = nowt
                         ts("probe_menu_object_ready", note="menu-object stability heuristic; visibility not proven")
-                        if args.no_window_observe:
+                        if not mode_components["window_observer"]:
                             stop_reason = "probe_menu_object_stable"
                             break
             # Combined auto-stop: probe menu-object stability AND screen pixels stable/non-black.
-            if probe_ready_seen and not args.no_window_observe and nowt - last_window_read >= 0.25:
+            if probe_ready_seen and mode_components["window_observer"] and nowt - last_window_read >= 0.25:
                 last_window_read = nowt
                 try:
                     lines = read_jsonl(run_dir / RUN_FILES["window_timeline"])
@@ -649,8 +934,8 @@ def capture(args) -> int:
                 except Exception:
                     msvcrt = None
             # Optional window-pixel-only fallback (explicit flag; not authoritative).
-            if (args.window_auto_stop and not probe_ready_seen and not args.no_window_observe
-                    and nowt - last_window_read >= 0.5):
+            if (mode_components["window_auto_stop"] and not probe_ready_seen
+                    and mode_components["window_observer"] and nowt - last_window_read >= 0.5):
                 last_window_read = nowt
                 try:
                     lines = read_jsonl(run_dir / RUN_FILES["window_timeline"])
@@ -668,6 +953,11 @@ def capture(args) -> int:
             game_exited = True
             ts("game_process_exited", pid=process_pid, exit_code=(sampler.exit_code if sampler else None))
         ts("stop_triggered", reason=stop_reason, elapsed_since_launch_s=round(time.perf_counter() - t_launch, 3))
+    except AmbiguousTargetError as e:
+        errors.append(f"ambiguous target instance: {e}")
+        say(f"ERROR: ambiguous target instance, refusing capture: {e}")
+        stop_reason = "ambiguous_instance"
+        ts("ambiguous_instance_refused", reason=str(e))
     except Exception as e:
         errors.append(f"capture exception: {type(e).__name__}: {e}")
         say(f"ERROR during capture: {type(e).__name__}: {e}")
@@ -767,13 +1057,21 @@ def capture(args) -> int:
         else:
             manifest["capture"]["probe"] = {"active": False}
 
+        identity = collect_identity_checks(run_dir, manifest, mode_components,
+                                           sampler, observer, probe_effective)
+        manifest["target_identity"] = identity
+        if not identity["consistent"]:
+            errors.append("target identity inconsistent across active components: " +
+                          ", ".join(identity.get("inconsistent_sources") or []))
         manifest["capture"]["stop_reason"] = stop_reason
         manifest["capture"]["stop_reason_text"] = STOP_TEXT.get(stop_reason, str(stop_reason))
         manifest["capture"]["stop_qpc"] = stop_requested_rec
         manifest["capture"]["stop_utc"] = utc_ns_to_iso(clock.to_utc_ns(stop_requested_rec))
         manifest["capture"]["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         manifest["errors"] = errors
-        if stop_reason in ("probe_menu_object_stable", "probe_menu_object_stable_and_screen_stable",
+        if stop_reason == "ambiguous_instance" or not identity["consistent"]:
+            manifest["status"] = "failed_ambiguous_instance"
+        elif stop_reason in ("probe_menu_object_stable", "probe_menu_object_stable_and_screen_stable",
                            "probe_menu_object_stable_window_unavailable", "window_stable_nonblack"):
             manifest["status"] = "completed_auto_detected"
         elif stop_reason == "user_observed":
@@ -788,6 +1086,13 @@ def capture(args) -> int:
         say(f"Collection stopped: {manifest['capture']['stop_reason_text']}")
 
     # ---------------- offline post-processing ----------------
+    if manifest.get("status") == "failed_ambiguous_instance":
+        manifest["analysis"] = {"summary_generated": False,
+                                "error": "refused: ambiguous or inconsistent target identity; no combined analysis produced"}
+        manifest["errors"] = errors
+        save_manifest()
+        say("Refusing offline analysis: ambiguous/inconsistent target identity. Raw observations are kept local only.")
+        return 1
     say("Post-processing: ETW extraction, UE4SS log timeline, offline analysis...")
     # Update actual config after run (probe installed state etc.) is already recorded.
     if manifest.get("process", {}).get("pid") and wpr_info.get("stopped") and (run_dir / RUN_FILES["etl"]).exists():
@@ -804,8 +1109,26 @@ def capture(args) -> int:
         else:
             say(f"ETW events extracted: {res.get('events_written')} events, lost={res.get('events_lost')}")
         save_manifest()
-    elif args.no_etw or wpr_info.get("skipped_reason"):
+    elif not mode_components["etw"] or wpr_info.get("skipped_reason"):
         manifest["capture"]["etw_extract"] = {"ok": False, "error": wpr_info.get("skipped_reason") or "disabled"}
+        save_manifest()
+
+    # ETW identity/ambiguity check after extraction (target PID present, no other
+    # Rebirth instances overlapping the capture window).
+    if manifest.get("target_identity") is not None:
+        identity = augment_identity_with_etw(manifest["target_identity"], run_dir, manifest)
+        manifest["target_identity"] = identity
+        if not identity.get("consistent") or identity.get("ambiguous"):
+            errors.append("target identity invalid after ETW check: inconsistent=" +
+                          ",".join(identity.get("inconsistent_sources") or []) +
+                          (" ambiguous=" + str(identity.get("ambiguity_reason")) if identity.get("ambiguous") else ""))
+            manifest["status"] = "failed_ambiguous_instance"
+            manifest["errors"] = errors
+            manifest["analysis"] = {"summary_generated": False,
+                                    "error": "refused: ETW revealed ambiguous or inconsistent target identity"}
+            save_manifest()
+            say("Refusing offline analysis: ETW identity check failed (ambiguous or inconsistent target).")
+            return 1
         save_manifest()
 
     # Offline analysis (also works for partial captures).
@@ -888,6 +1211,8 @@ def print_summary(summary: dict, run_dir: Path):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RebirthStartupProbe external startup capture orchestrator")
+    p.add_argument("--capture-mode", choices=list(CAPTURE_MODES), default="full",
+                   help="diagnostic component selection: full | etw_only | etw_process_sampler | etw_window_observer | etw_probe")
     p.add_argument("--out-dir", default=str(ROOT / "captures" / "startup"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--exe", default=str(DEFAULT_EXE))

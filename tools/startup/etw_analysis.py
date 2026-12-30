@@ -360,7 +360,12 @@ def analyze_samples(dataset: EtwDataset, registry: ModuleRegistry, target_pid: i
     funcs: dict[str, dict] = {}
     unresolved_frames = 0
     total_frames = 0
+    # Captured stacks (at least one stack frame extracted from the ETL) are kept
+    # distinct from instruction-pointer-only fallback samples (sample has an IP
+    # but no call stack).  Only the former count as stack coverage.
     samples_with_stack = 0
+    ip_only_fallback_samples = 0
+    no_stack_no_ip_samples = 0
     samples_total_weight = 0.0
     per_thread = Counter()
     per_thread_resolved = Counter()
@@ -403,9 +408,10 @@ def analyze_samples(dataset: EtwDataset, registry: ModuleRegistry, target_pid: i
             ip = int(ip_arr[idx])
             if ip:
                 resolved = (registry.resolve(ip, t_ns),)
-                samples_with_stack += 1
+                ip_only_fallback_samples += 1
                 leaf_unresolved_samples += 1
             else:
+                no_stack_no_ip_samples += 1
                 resolved = ()
                 continue
         frames_n = len(resolved)
@@ -508,6 +514,11 @@ def analyze_samples(dataset: EtwDataset, registry: ModuleRegistry, target_pid: i
         "sample_count": n, "sample_weight": round(total, 2),
         "samples_with_stack": samples_with_stack,
         "stack_coverage_fraction": round(samples_with_stack / n, 4) if n else None,
+        "captured_stack_samples": samples_with_stack,
+        "ip_only_fallback_samples": ip_only_fallback_samples,
+        "ip_only_fallback_fraction": round(ip_only_fallback_samples / n, 4) if n else None,
+        "no_stack_no_ip_samples": no_stack_no_ip_samples,
+        "samples_with_any_ip": samples_with_stack + ip_only_fallback_samples,
         "frames_total": total_frames, "frames_unresolved": unresolved_frames,
         "frame_resolution_fraction": round(1.0 - unresolved_frames / total_frames, 4) if total_frames else None,
         "leaf_unresolved_samples": int(leaf_unresolved_samples),
@@ -530,24 +541,99 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                     registry: ModuleRegistry | None = None, progress=None) -> dict:
     """Chronological state-machine thread accounting from CSwitch + ReadyThread.
 
+    Thread identities are lifetime-aware: ThreadStart/ThreadStop events pair into
+    per-lifetime records so a TID reused after ThreadStop never merges two threads'
+    state.  State intervals are capped at each lifetime's observed stop; a
+    terminated thread is never extended to the capture endpoint.
+
     Wait stacks are aggregated as raw signature bytes during the pass; only the
-    top blocked-time signatures and top waits are resolved afterwards.
+    top blocked-time signatures and top waits are resolved afterwards.  Direct
+    wait intervals are also clipped to phase boundaries so they can be reconciled
+    against the phase state accounting.
     """
     t_start = time.perf_counter()
     nc = len(dataset.cs_t)
     nr = len(dataset.rd_t)
     if nc == 0:
         return {"available": False, "reason": "no_cswitch_events", "threads": [], "phases": [],
-                "waits": [], "dependencies": [], "blocking_functions": []}
+                "waits": [], "main_thread_waits": [], "dependencies": [],
+                "blocking_functions": [], "main_thread_blocking_functions": [],
+                "wait_phase_reconciliation": {}, "thread_lifetimes_considered": 0}
 
     phase_lookup = PhaseLookup(phases)
     n_phases = len(phase_lookup.ranges)
-    # per-tid accounting: [running, ready, blocked, unknown] milliseconds
+
+    # ---- lifetime-aware thread identities --------------------------------
+    raw_lifetimes = list(getattr(dataset, "thread_lifetimes", None) or [])
+    if not raw_lifetimes:
+        # Backward-compatible fallback for datasets built without the helper.
+        tids = set(dataset.thread_start_by_tid) | set(dataset.thread_stop_by_tid)
+        for tid in sorted(tids):
+            raw_lifetimes.append({
+                "tid": tid, "start_ns": dataset.thread_start_by_tid.get(tid),
+                "stop_ns": dataset.thread_stop_by_tid.get(tid),
+                "start_observed": tid in dataset.thread_start_by_tid,
+                "stop_observed": tid in dataset.thread_stop_by_tid,
+            })
+    lifetimes: list[dict] = []
+    for l in raw_lifetimes:
+        l = dict(l)
+        l["lifetime_id"] = len(lifetimes)
+        lifetimes.append(l)
+    for life in lifetimes:
+        life["terminated"] = bool(life.get("stop_observed"))
+    lives_by_tid: dict[int, list[dict]] = defaultdict(list)
+    for life in lifetimes:
+        lives_by_tid[int(life["tid"])].append(life)
+    for arr in lives_by_tid.values():
+        arr.sort(key=lambda l: (l["start_ns"] if l.get("start_ns") is not None else -10**30))
+    lid_to_life: dict[int, dict] = {l["lifetime_id"]: l for l in lifetimes}
+
+    def life_start(life: dict) -> int:
+        s = life.get("start_ns")
+        return int(s) if s is not None else int(start_ns)
+
+    def life_end(life: dict) -> int:
+        e = life.get("stop_ns")
+        if e is None:
+            return int(end_ns)
+        return int(e) if e < end_ns else int(end_ns)
+
+    def resolve_lifetime(tid: int, t_ns: int) -> dict:
+        arr = lives_by_tid.get(tid)
+        if not arr:
+            life = {"lifetime_id": len(lifetimes), "tid": tid, "pid": target_pid,
+                    "start_ns": t_ns, "stop_ns": None, "start_observed": False,
+                    "stop_observed": False, "terminated": False,
+                    "lifetime_index": len(lifetimes)}
+            lifetimes.append(life)
+            lid_to_life[life["lifetime_id"]] = life
+            lives_by_tid[tid] = [life]
+            return life
+        chosen = None
+        for life in arr:
+            s = life.get("start_ns")
+            e = life.get("stop_ns")
+            if (s is None or int(s) <= t_ns) and (e is None or t_ns <= int(e)):
+                chosen = life  # latest matching (arr is start-sorted)
+        if chosen is not None:
+            return chosen
+        first_start = arr[0].get("start_ns")
+        if first_start is not None and t_ns < int(first_start):
+            # Kernel event slightly anticipates the ThreadStart record.
+            return arr[0]
+        # Event after the last observed ThreadStop for a known TID: it is a
+        # trailing/out-of-order kernel record and must not create a phantom
+        # lifetime or revive the terminated thread.  A genuine TID reuse has a
+        # new ThreadStart event and therefore a new lifetime already.
+        return None
+
+    # per-lid accounting: [running, ready, blocked, unknown] milliseconds
     totals: dict[int, list] = {}
     phase_totals: dict[int, dict[str, list]] = {}
-    states_state: dict[int, int] = {}
-    states_since: dict[int, int] = {}
-    states_reason: dict[int, int] = {}
+    state_by_lid: dict[int, int] = {}
+    since_by_lid: dict[int, int] = {}
+    reason_by_lid: dict[int, int] = {}
     active_wait: dict[int, dict] = {}
     cpu_running: dict[int, int | None] = {}
     waits_heap: list[tuple] = []
@@ -556,9 +642,13 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
     sig_stats: dict[bytes, list] = {}
     dependencies: dict[tuple, list] = defaultdict(lambda: [0, 0.0, None, None, []])
     wake_by_ready = 0
+    # Direct wait duration clipped to each phase for the main thread, used to
+    # reconcile CF-switch wait extraction with phase accounting.
+    main_direct_wait_phase: dict[str, float] = defaultdict(float)
+    main_direct_wait_phase_count: dict[str, int] = defaultdict(int)
+    main_wait_reasons: dict[int, list] = defaultdict(lambda: [0, 0.0])
+    lived_events_seen = 0
 
-    tid_start = dataset.thread_start_by_tid
-    tid_end = dataset.thread_stop_by_tid
     t_arr = dataset.cs_t
     rd_t_arr = dataset.rd_t
 
@@ -566,22 +656,31 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
     # total array slots: [running, ready, blocked, unknown]
     TOTAL_SLOT = {0: 3, 1: 2, 2: 1, 3: 0, 4: 3}
 
-    def account(tid: int, since: int, end_t: int, state_code: int):
+    def account(lid: int, since: int, end_t: int, state_code: int):
         if end_t <= since:
+            return
+        life = lid_to_life.get(lid)
+        if life is None:
             return
         lo = since if since > start_ns else start_ns
         hi = end_t if end_t < end_ns else end_ns
+        ls = life_start(life)
+        le = life_end(life)
+        if lo < ls:
+            lo = ls
+        if hi > le:
+            hi = le
         if hi <= lo:
             return
         state_idx = TOTAL_SLOT.get(state_code, 3)
         ms = (hi - lo) / 1e6
-        tot = totals.get(tid)
+        tot = totals.get(lid)
         if tot is None:
             tot = [0.0, 0.0, 0.0, 0.0]
-            totals[tid] = tot
-            phase_totals[tid] = {}
+            totals[lid] = tot
+            phase_totals[lid] = {}
         tot[state_idx] += ms
-        pto = phase_totals[tid]
+        pto = phase_totals[lid]
         for pname, ov in phase_lookup.overlaps(lo, hi):
             arr = pto.get(pname)
             if arr is None:
@@ -589,35 +688,39 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                 pto[pname] = arr
             arr[state_idx] += ov / 1e6
 
-    def set_state(tid: int, state: int, t_ns: int, reason_idx: int | None = None):
-        if tid in states_state:
-            account(tid, states_since[tid], t_ns, states_state[tid])
+    def set_state(lid: int, state: int, t_ns: int, reason_idx: int | None = None):
+        life = lid_to_life[lid]
+        if lid in state_by_lid:
+            account(lid, since_by_lid[lid], t_ns, state_by_lid[lid])
         else:
-            base = tid_start.get(tid, start_ns)
+            base = life_start(life)
             base = base if base > start_ns else start_ns
             if t_ns > base:
-                account(tid, base, t_ns, STATE_CODES["unknown"])  # before first observed switch
-        states_state[tid] = state
-        states_since[tid] = t_ns
+                account(lid, base, t_ns, STATE_CODES["unknown"])  # before first observed switch
+        state_by_lid[lid] = state
+        since_by_lid[lid] = t_ns
         if reason_idx is not None:
-            states_reason[tid] = reason_idx
+            reason_by_lid[lid] = reason_idx
         if state == STATE_CODES["blocked"]:
-            if tid not in active_wait:
-                active_wait[tid] = {"start_ns": t_ns, "reason_idx": reason_idx or 0,
+            if lid not in active_wait:
+                active_wait[lid] = {"start_ns": t_ns, "reason_idx": reason_idx or 0,
                                     "stack_off": 0, "stack_len": 0,
                                     "frame_offset": None, "state": "Wait"}
-        else:
-            if tid in active_wait and state != STATE_CODES["blocked"]:
-                # Should normally be closed by the caller with duration/stack info.
-                pass
 
-    def close_wait(tid: int, end_t: int, resolved_by_ready: bool, unobserved: bool,
+    def close_wait(lid: int, end_t: int, resolved_by_ready: bool, unobserved: bool,
                    t_for_sig: int):
         """Finalize active blocked wait; aggregate signature and heap."""
         nonlocal wait_seq
-        w = active_wait.pop(tid, None)
+        w = active_wait.pop(lid, None)
         if w is None:
             return None
+        life = lid_to_life[lid]
+        tid = int(life["tid"])
+        le = life_end(life)
+        if end_t > le:
+            end_t = le
+        if end_t > end_ns:
+            end_t = end_ns
         dur_ms = (end_t - w["start_ns"]) / 1e6
         if dur_ms < 0:
             dur_ms = 0.0
@@ -643,9 +746,8 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
         if end_t > st[5]:
             st[5] = end_t
         wait_seq += 1
-        # Keep top 600 waits by duration (min-heap).
         item = (dur_ms, wait_seq, tid, w["start_ns"], end_t, w.get("reason_idx", 0), sig,
-                resolved_by_ready, unobserved)
+                resolved_by_ready, unobserved, lid)
         if len(waits_heap) < 600:
             heapq.heappush(waits_heap, item)
         elif dur_ms > waits_heap[0][0]:
@@ -655,7 +757,18 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                 heapq.heappush(main_waits_heap, item)
             elif dur_ms > main_waits_heap[0][0]:
                 heapq.heapreplace(main_waits_heap, item)
-        return {"tid": tid, "duration_ms": dur_ms, "signature": sig, "reason_idx": w.get("reason_idx", 0),
+            rs = main_wait_reasons[w.get("reason_idx", 0)]
+            rs[0] += 1
+            rs[1] += dur_ms
+            # Clip this wait to the capture window, lifetime bounds and phases.
+            lo = max(w["start_ns"], start_ns, life_start(life))
+            hi = min(end_t, end_ns, le)
+            if hi > lo:
+                for pname, ov in phase_lookup.overlaps(lo, hi):
+                    main_direct_wait_phase[pname] += ov / 1e6
+                    main_direct_wait_phase_count[pname] += 1
+        return {"tid": tid, "lifetime_id": lid, "duration_ms": dur_ms, "signature": sig,
+                "reason_idx": w.get("reason_idx", 0),
                 "resolved_by_ready_event": resolved_by_ready, "ready_event_unobserved": unobserved}
 
     def cs_iter():
@@ -684,30 +797,35 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
             c = next(ci, None)
             processed += 1
             if old_pid == target_pid and old_tid:
-                if st_code == STATE_CODES["blocked"]:
-                    state_out = STATE_CODES["blocked"]
-                elif st_code == STATE_CODES["ready"]:
-                    state_out = STATE_CODES["ready"]
-                else:
-                    state_out = STATE_CODES["unknown"]
-                state_name = STATE_NAMES[state_out]
-                set_state(old_tid, state_out, t_ns, reason_idx)
-                if state_out == STATE_CODES["blocked"] and old_tid in active_wait:
-                    active_wait[old_tid]["stack_off"] = stack_off
-                    active_wait[old_tid]["stack_len"] = stack_len
-                if cpu >= 0:
-                    cpu_running[cpu] = old_tid
+                life = resolve_lifetime(int(old_tid), t_ns)
+                if life is not None:
+                    lid = life["lifetime_id"]
+                    if st_code == STATE_CODES["blocked"]:
+                        state_out = STATE_CODES["blocked"]
+                    elif st_code == STATE_CODES["ready"]:
+                        state_out = STATE_CODES["ready"]
+                    else:
+                        state_out = STATE_CODES["unknown"]
+                    set_state(lid, state_out, t_ns, reason_idx)
+                    if state_out == STATE_CODES["blocked"] and lid in active_wait:
+                        active_wait[lid]["stack_off"] = stack_off
+                        active_wait[lid]["stack_len"] = stack_len
+                    if cpu >= 0:
+                        cpu_running[cpu] = lid
             if new_pid == target_pid and new_tid:
-                prev = states_state.get(new_tid)
-                if prev == STATE_CODES["blocked"]:
-                    close_wait(new_tid, t_ns, False, True, t_ns)
-                    account(new_tid, states_since.get(new_tid, t_ns), t_ns, STATE_CODES["blocked"])
-                    states_state[new_tid] = STATE_CODES["running"]
-                    states_since[new_tid] = t_ns
-                else:
-                    set_state(new_tid, STATE_CODES["running"], t_ns)
-                if cpu >= 0:
-                    cpu_running[cpu] = new_tid
+                life = resolve_lifetime(int(new_tid), t_ns)
+                if life is not None:
+                    lid = life["lifetime_id"]
+                    prev = state_by_lid.get(lid)
+                    if prev == STATE_CODES["blocked"]:
+                        close_wait(lid, t_ns, False, True, t_ns)
+                        account(lid, since_by_lid.get(lid, t_ns), t_ns, STATE_CODES["blocked"])
+                        state_by_lid[lid] = STATE_CODES["running"]
+                        since_by_lid[lid] = t_ns
+                    else:
+                        set_state(lid, STATE_CODES["running"], t_ns)
+                    if cpu >= 0:
+                        cpu_running[cpu] = lid
             if cpu >= 0 and new_pid != target_pid:
                 cpu_running[cpu] = None
         else:
@@ -716,15 +834,22 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
             processed += 1
             if wake_pid == target_pid and wake_tid:
                 wake_by_ready += 1
-                if states_state.get(wake_tid) == STATE_CODES["blocked"]:
-                    waker = cpu_running.get(cpu) if cpu is not None and cpu >= 0 else None
-                    wstart = states_since.get(wake_tid, t_ns)
-                    w = close_wait(wake_tid, t_ns, True, False, t_ns)
-                    account(wake_tid, wstart, t_ns, STATE_CODES["blocked"])
-                    states_state[wake_tid] = STATE_CODES["ready"]
-                    states_since[wake_tid] = t_ns
-                    if w is not None and waker is not None:
-                        d = dependencies[(waker, wake_tid)]
+                life = resolve_lifetime(int(wake_tid), t_ns)
+                if life is None:
+                    continue
+                lid = life["lifetime_id"]
+                if state_by_lid.get(lid) == STATE_CODES["blocked"]:
+                    waker_lid = cpu_running.get(cpu) if cpu is not None and cpu >= 0 else None
+                    wstart = since_by_lid.get(lid, t_ns)
+                    w = close_wait(lid, t_ns, True, False, t_ns)
+                    account(lid, wstart, t_ns, STATE_CODES["blocked"])
+                    state_by_lid[lid] = STATE_CODES["ready"]
+                    since_by_lid[lid] = t_ns
+                    waker_tid = None
+                    if waker_lid is not None and waker_lid in lid_to_life:
+                        waker_tid = int(lid_to_life[waker_lid]["tid"])
+                    if w is not None and waker_tid is not None:
+                        d = dependencies[(waker_tid, int(wake_tid))]
                         d[0] += 1
                         d[1] += w["duration_ms"]
                         d[2] = t_ns if d[2] is None else min(d[2], t_ns)
@@ -732,25 +857,34 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                         if len(d[4]) < 3:
                             d[4].append((t_ns, w["duration_ms"], w["reason_idx"], w["signature"]))
                 else:
-                    if wake_tid not in states_state or states_state.get(wake_tid) != STATE_CODES["running"]:
-                        set_state(wake_tid, STATE_CODES["ready"], t_ns)
+                    if state_by_lid.get(lid) != STATE_CODES["running"]:
+                        set_state(lid, STATE_CODES["ready"], t_ns)
         if progress is not None and (processed & 0xFFFF) == 0:
             now = time.perf_counter()
             if now - last_tick >= 0.5:
-                progress.tick(processed, nc + nr, extra={"threads": len(states_state)})
+                progress.tick(processed, nc + nr, extra={"threads": len(state_by_lid)})
                 last_tick = now
+        lived_events_seen += 1
 
-    # Finalize open intervals and active waits at end_ns.
-    for tid, st in list(states_state.items()):
-        account(tid, states_since.get(tid, end_ns), end_ns, st)
-        if tid in active_wait:
-            close_wait(tid, end_ns, False, False, end_ns)
-    for tid in list(active_wait.keys()):
-        # Threads that never had a recorded switch state but somehow have a wait.
-        close_wait(tid, end_ns, False, False, end_ns)
+    # Finalize open intervals and active waits at each lifetime's actual end
+    # (ThreadStop when observed, otherwise capture end).  Terminated threads are
+    # never extended to the capture endpoint.
+    for life in lifetimes:
+        lid = life["lifetime_id"]
+        le = life_end(life)
+        if lid in state_by_lid:
+            account(lid, since_by_lid[lid], le, state_by_lid[lid])
+            if lid in active_wait:
+                close_wait(lid, le, False, False, le)
+        else:
+            # Thread observed only via start/stop lifetime events (no CSwitch).
+            account(lid, life_start(life), le, STATE_CODES["unknown"])
+    for lid in list(active_wait.keys()):
+        if lid not in state_by_lid:
+            close_wait(lid, life_end(lid_to_life[lid]), False, False, life_end(lid_to_life[lid]))
 
     if progress is not None:
-        progress.end("thread_accounting", events=processed, extra={"threads": len(states_state)})
+        progress.end("thread_accounting", events=processed, extra={"threads": len(state_by_lid)})
         progress.begin("wait_dependency_analysis", total=len(sig_stats), unit="signatures")
     # ---- post-pass: resolve top signatures and waits ---------------------
     reason_names = dataset.reason_names
@@ -779,11 +913,12 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
     blocking = defaultdict(lambda: {"blocked_samples": 0, "blocked_ms": 0.0, "threads": Counter(),
                                     "thread_ms": defaultdict(float),
                                     "wait_reasons": Counter(), "callers": Counter(), "stacks": []})
+    main_blocking = defaultdict(lambda: {"blocked_samples": 0, "blocked_ms": 0.0,
+                                         "wait_reasons": Counter(), "stacks": []})
     no_stack_waits = 0
     no_stack_ms = 0.0
     # Prioritise signatures observed on the main/game thread (the critical path),
-    # then remaining signatures by total blocked time.  Idle worker threads can
-    # otherwise dominate a pure duration ranking with long kernel waits.
+    # then remaining signatures by total blocked time.
     def _sig_priority(kv):
         st_v = kv[1]
         on_main = 0 if (main_thread is not None and main_thread in st_v[2]) else 1
@@ -816,6 +951,15 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                     b["callers"][frames[leaf_i + 1]["key"]] += count
                 if len(b["stacks"]) < 3:
                     b["stacks"].append([f["label"] for f in frames[:24]])
+                if main_thread is not None and main_thread in tc_ms:
+                    main_ms = tc_ms[main_thread]
+                    mb = main_blocking[leaf_label]
+                    mb["blocked_samples"] += tc.get(main_thread, 0)
+                    mb["blocked_ms"] += main_ms
+                    for ridx, c_x in rc.items():
+                        mb["wait_reasons"][reason_names[ridx] if ridx < len(reason_names) else str(ridx)] += c_x
+                    if len(mb["stacks"]) < 3:
+                        mb["stacks"].append([f["label"] for f in frames[:24]])
             else:
                 no_stack_waits += count
                 no_stack_ms += tms
@@ -837,19 +981,27 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                       "confidence": "statistical_inference_from_etw_cswitch_stack_and_ready_pairing"}
                      for k, v in blocking.items()]
     blocking_list.sort(key=lambda x: (-x["blocked_ms"], -x["blocked_count"]))
+    main_blocking_list = [{"function": k, "blocked_count": v["blocked_samples"],
+                           "blocked_ms": round(v["blocked_ms"], 3),
+                           "wait_reasons": dict(v["wait_reasons"]),
+                           "example_stacks": v["stacks"],
+                           "thread": "main_candidate",
+                           "thread_tid": main_thread,
+                           "confidence": "statistical_inference_from_etw_cswitch_stack_and_ready_pairing"}
+                          for k, v in main_blocking.items()]
+    main_blocking_list.sort(key=lambda x: (-x["blocked_ms"], -x["blocked_count"]))
 
-    waits_out = []
-    merged_waits = {}
-    for it in list(waits_heap) + list(main_waits_heap):
-        merged_waits[it[1]] = it  # dedup by sequence
-    for item in sorted(merged_waits.values(), key=lambda x: (0 if x[2] == main_thread else 1, -x[0]))[:450]:
-        dur_ms, seq, tid, s_ns, e_ns, ridx, sig, res_ready, unobs = item
+    def format_wait(item):
+        dur_ms, seq, tid, s_ns, e_ns, ridx, sig, res_ready, unobs, lid = item
         frames = frames_for_sig(sig, s_ns) if sig else ()
         leaf, leaf_i = first_user_frame(frames)
         leaf_key = leaf.get("key") if leaf else None
         leaf_label = leaf.get("label") if leaf else None
-        waits_out.append({
-            "tid": tid, "start_ns": s_ns, "end_ns": e_ns, "duration_ms": round(dur_ms, 3),
+        life = lid_to_life.get(lid, {})
+        out = {
+            "tid": tid, "lifetime_id": lid,
+            "lifetime_index": life.get("lifetime_index", lid),
+            "start_ns": s_ns, "end_ns": e_ns, "duration_ms": round(dur_ms, 3),
             "wait_reason": reason_names[ridx] if ridx < len(reason_names) else str(ridx),
             "state": "Wait",
             "is_main_candidate_thread": tid == main_thread,
@@ -860,10 +1012,25 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
             "leaf_stack_index": leaf_i if leaf else None,
             "leaf_frame_offset": leaf.get("frame_offset") if leaf else None,
             "stack_available": bool(frames),
-            **({"resolved_by_ready_event": True} if res_ready else {}),
-            **({"ready_event_unobserved": True} if unobs else {}),
-            **({"unresolved_at_capture_end": True} if not res_ready and not unobs else {}),
-        })
+            "stack_frame_count": len(frames),
+        }
+        if res_ready:
+            out["resolved_by_ready_event"] = True
+        if unobs:
+            out["ready_event_unobserved"] = True
+        if not res_ready and not unobs:
+            out["unresolved_at_capture_end"] = True
+        return out
+
+    # Global wait ranking (main-first then duration), deduped by sequence.
+    merged_waits = {}
+    for it in list(waits_heap) + list(main_waits_heap):
+        merged_waits[it[1]] = it  # dedup by sequence
+    waits_out = [format_wait(item) for item in sorted(
+        merged_waits.values(), key=lambda x: (0 if x[2] == main_thread else 1, -x[0]))[:450]]
+    # Independent main-thread wait ranking (never crowded out by global waits).
+    main_waits_out = [format_wait(item) for item in sorted(
+        {it[1]: it for it in main_waits_heap}.values(), key=lambda x: -x[0])[:250]]
 
     deps_out = []
     for (waker, waiter), d in dependencies.items():
@@ -879,10 +1046,10 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
                          "examples": examples})
     deps_out.sort(key=lambda x: -x["total_wait_ms"])
 
-    # ---- thread summaries -------------------------------------------------
-    def phase_dict(tid: int):
+    # ---- thread summaries (one entry per lifetime identity) --------------
+    def phase_dict_lid(lid: int):
         out = {}
-        for pname, arr in (phase_totals.get(tid) or {}).items():
+        for pname, arr in (phase_totals.get(lid) or {}).items():
             d = {}
             for i, nm in enumerate(("running", "ready", "blocked", "unknown")):
                 if arr[i]:
@@ -890,27 +1057,103 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
             out[pname] = d
         return out
 
-    def totals_dict(tid: int):
-        arr = totals.get(tid) or [0.0, 0.0, 0.0, 0.0]
+    def totals_dict_arr(arr):
         d = {}
         for i, nm in enumerate(("running", "ready", "blocked", "unknown")):
             if arr[i] or nm in ("running", "ready", "blocked", "unknown"):
                 d[nm] = round(arr[i], 3)
         return d
 
+    def agg_for_tid(tid: int):
+        arr = [0.0, 0.0, 0.0, 0.0]
+        phases: dict[str, list] = {}
+        for life in lives_by_tid.get(tid, []):
+            lid = life["lifetime_id"]
+            tarr = totals.get(lid)
+            if tarr:
+                for i in range(4):
+                    arr[i] += tarr[i]
+            for pname, parr in (phase_totals.get(lid) or {}).items():
+                dst = phases.setdefault(pname, [0.0, 0.0, 0.0, 0.0])
+                for i in range(4):
+                    dst[i] += parr[i]
+        return arr, phases
+
     thread_summaries = []
     duration_total_ms = max(1.0, (end_ns - start_ns) / 1e6)
-    for tid, arr in totals.items():
+    for life in lifetimes:
+        lid = life["lifetime_id"]
+        arr = totals.get(lid, [0.0, 0.0, 0.0, 0.0])
+        if not any(arr) and not (life.get("start_observed") or life.get("stop_observed")):
+            continue
+        ls = life_start(life)
+        le = life_end(life)
         thread_summaries.append({
-            "tid": tid, "is_main_candidate": tid == main_thread,
+            "tid": int(life["tid"]), "lifetime_id": lid,
+            "lifetime_index": life.get("lifetime_index", lid),
+            "is_main_candidate": (main_thread is not None and int(life["tid"]) == main_thread),
+            "lifetime_start_ns": ls, "lifetime_stop_ns": (int(life["stop_ns"]) if life.get("stop_ns") is not None else None),
+            "lifetime_start_ms_from_s00": round((ls - start_ns) / 1e6, 3),
+            "lifetime_end_ms_from_s00": round((le - start_ns) / 1e6, 3),
+            "terminated": bool(life.get("stop_observed")),
+            "start_observed": bool(life.get("start_observed")),
             "running_ms": round(arr[0], 3), "ready_ms": round(arr[1], 3),
             "blocked_ms": round(arr[2], 3), "unknown_ms": round(arr[3], 3),
             "cpu_cores_avg": round(arr[0] / duration_total_ms, 4),
-            "phases": phase_dict(tid),
+            "phases": phase_dict_lid(lid),
         })
-    thread_summaries.sort(key=lambda x: (-x["running_ms"] - x["blocked_ms"], x["tid"]))
-    main_tot = totals_dict(main_thread) if main_thread in totals else {}
-    main_phases = phase_dict(main_thread) if main_thread in totals else {}
+    thread_summaries.sort(key=lambda x: (-(0 if x["is_main_candidate"] else 1),
+                                         -(x["running_ms"] + x["blocked_ms"]), x["tid"], x["lifetime_id"]))
+    if main_thread is not None:
+        main_arr, main_ph = agg_for_tid(main_thread)
+        main_tot = totals_dict_arr(main_arr)
+        main_phases = {}
+        for pname, arr in main_ph.items():
+            d = {}
+            for i, nm in enumerate(("running", "ready", "blocked", "unknown")):
+                if arr[i]:
+                    d[nm] = round(arr[i], 3)
+            main_phases[pname] = d
+    else:
+        main_tot, main_phases = {}, {}
+
+    # ---- wait/phase reconciliation ----------------------------------------
+    main_blocked_by_phase: dict[str, float] = {}
+    if main_thread is not None:
+        for life in lives_by_tid.get(main_thread, []):
+            for pname, parr in (phase_totals.get(life["lifetime_id"]) or {}).items():
+                main_blocked_by_phase[pname] = main_blocked_by_phase.get(pname, 0.0) + parr[2]
+    recon_phases = []
+    for pname in [r[2] for r in phase_lookup.ranges]:
+        if not pname:
+            continue
+        acct = round(main_blocked_by_phase.get(pname, 0.0), 3)
+        direct = round(main_direct_wait_phase.get(pname, 0.0), 3)
+        recon_phases.append({
+            "phase": pname,
+            "main_blocked_accounted_ms": acct,
+            "main_direct_wait_clipped_ms": direct,
+            "delta_ms": round(direct - acct, 3),
+            "main_direct_wait_count": int(main_direct_wait_phase_count.get(pname, 0)),
+        })
+    total_acct = round(sum(v for v in main_blocked_by_phase.values()), 3)
+    total_direct = round(sum(v for v in main_direct_wait_phase.values()), 3)
+    wait_phase_reconciliation = {
+        "note": ("Direct wait extraction (CSwitch switch-out paired with ReadyThread/switch-in) "
+                 "is clipped to phase boundaries and lifetime bounds; it should equal the phase "
+                 "state-machine blocked total for the main thread."),
+        "main_blocked_accounted_ms": total_acct,
+        "main_direct_wait_clipped_ms": total_direct,
+        "delta_ms": round(total_direct - total_acct, 3),
+        "phases": recon_phases,
+    }
+
+    main_reason_ranking = [
+        {"wait_reason": reason_names[ridx] if ridx < len(reason_names) else str(ridx),
+         "count": int(v[0]), "blocked_ms": round(v[1], 3)}
+        for ridx, v in sorted(main_wait_reasons.items(), key=lambda kv: -kv[1][1])
+    ]
+    reused_tids = sorted(tid for tid, arr in lives_by_tid.items() if len(arr) > 1)
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
     if progress is not None:
@@ -920,13 +1163,19 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
     return {
         "available": True,
         "events_cswitch": nc, "events_ready": nr,
-        "threads_started": len(tid_start), "threads_in_switch_trace": len(states_state),
+        "threads_started": len(lifetimes), "threads_in_switch_trace": len(state_by_lid),
+        "thread_lifetimes_considered": len(lifetimes),
+        "tid_reuse_detected": reused_tids,
+        "thread_identity_model": "lifetime_aware_start_stop_capped",
         "main_thread_totals_ms": main_tot,
         "main_thread_phases_ms": main_phases,
-        "threads": thread_summaries[:200],
+        "threads": thread_summaries[:400],
         "waits": waits_out,
+        "main_thread_waits": main_waits_out,
+        "main_thread_wait_reason_ranking": main_reason_ranking,
         "dependencies": deps_out,
         "blocking_functions": blocking_list,
+        "main_thread_blocking_functions": main_blocking_list[:80],
         "ready_events_used": wake_by_ready,
         "wait_count": sum(v[0] for v in sig_stats.values()),
         "blocked_ms_total": round(total_blocked_ms, 3),
@@ -934,9 +1183,12 @@ def analyze_threads(dataset: EtwDataset, target_pid: int, main_thread: int | Non
         "resolved_wait_stack_signatures": min(RESOLVE_SIG_LIMIT, len(sig_stats)),
         "resolved_signature_blocked_ms_coverage": round(covered_ms / total_blocked_ms, 4) if total_blocked_ms else None,
         "no_stack_wait_count": no_stack_waits, "no_stack_wait_ms": round(no_stack_ms, 3),
+        "wait_phase_reconciliation": wait_phase_reconciliation,
         "state_machine_elapsed_ms": elapsed_ms,
         "limitations": [
             "blocked/ready classification uses kernel CSwitch old-state and ReadyThread pairing",
+            "thread state intervals are terminated at observed ThreadStop events and are never extended to the capture endpoint",
+            "TIDs are lifetime-aware: a TID reused after ThreadStop is a separate identity",
             "switch-out stack is attributed to the switched-out thread; stacks may be absent if WPR stack keywords were not captured",
             "waits without a ready event are flagged ready_event_unobserved",
             f"wait-stack resolution covers the top {RESOLVE_SIG_LIMIT} distinct signatures by blocked time; aggregate coverage is reported",

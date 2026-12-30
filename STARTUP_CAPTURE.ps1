@@ -3,6 +3,7 @@ param(
     [ValidateSet('auto', 'full', 'ue4ss_only', 'vanilla')][string]$ModConfiguration = 'auto',
     [ValidateSet('unknown', 'warm', 'post_reboot')][string]$CacheCondition = 'unknown',
     [ValidateSet('auto', 'ue4ss', 'external_only')][string]$ProbeConfiguration = 'auto',
+    [ValidateSet('full', 'etw_only', 'etw_process_sampler', 'etw_window_observer', 'etw_probe')][string]$CaptureMode = 'full',
     [ValidateRange(20, 3600)][int]$TimeoutSeconds = 300,
     [string]$OutDir = '',
     [string]$Exe = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe',
@@ -25,7 +26,6 @@ $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $repo 'captures\startup' }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
-if ([string]::IsNullOrWhiteSpace($ManualMarkerFile)) { $ManualMarkerFile = Join-Path $OutDir '.manual_menu_ready_marker' }
 
 function Quote-Arg([string]$a) {
     if ($a -match '[\s"]') { return '"' + ($a -replace '"', '\"') + '"' }
@@ -42,6 +42,7 @@ if (!$isAdmin -and !$NoElevate -and !$DryRun -and !$ElevatedChild) {
                    '-ModConfiguration', $ModConfiguration,
                    '-CacheCondition', $CacheCondition,
                    '-ProbeConfiguration', $ProbeConfiguration,
+                   '-CaptureMode', $CaptureMode,
                    '-TimeoutSeconds', $TimeoutSeconds,
                    '-OutDir', $OutDir,
                    '-Exe', $Exe,
@@ -87,6 +88,7 @@ try {
         '--out-dir', $OutDir,
         '--exe', $Exe,
         '--launch-mode', $LaunchMode,
+        '--capture-mode', $CaptureMode,
         '--mod-configuration', $ModConfiguration,
         '--cache-condition', $CacheCondition,
         '--probe-configuration', $ProbeConfiguration,

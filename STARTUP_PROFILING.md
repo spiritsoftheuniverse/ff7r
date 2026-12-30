@@ -58,6 +58,13 @@ Common options:
 .\STARTUP_CAPTURE.ps1 -ManualMarkerFile C:\temp\menu_ready.flag
 .\STARTUP_CAPTURE.ps1 -DryRun -NoElevate       # validate profile/preflight only
 
+# Diagnostic component-isolation modes (each still records ETW; no game changes)
+.\STARTUP_CAPTURE.ps1 -CaptureMode etw_only               # ETW only + manual readiness marker
+.\STARTUP_CAPTURE.ps1 -CaptureMode etw_process_sampler    # ETW + external process/thread sampler
+.\STARTUP_CAPTURE.ps1 -CaptureMode etw_window_observer    # ETW + GDI window observer
+.\STARTUP_CAPTURE.ps1 -CaptureMode etw_probe              # ETW + UE4SS milestone probe
+.\STARTUP_CAPTURE.ps1                                     # full collection (all components)
+
 # Offline re-analysis of existing captured evidence (no elevation, no capture repeat)
 .\STARTUP_ANALYZE.ps1 -Latest
 .\STARTUP_ANALYZE.ps1 -RunDir .\captures\startup\<run_id>
@@ -79,6 +86,27 @@ non-black pixels. If that does not happen, press **ENTER** in the launcher conso
 (or create the `-ManualMarkerFile`) when the main menu is visible. This is
 recorded as a *user-observed menu readiness* event, never as a native milestone
 timestamp. The timeout always remains active.
+
+**Diagnostic component isolation (`-CaptureMode`).** `full` is the default
+capture. `etw_only` runs WPR + game launch and requires a manual readiness
+marker (press ENTER in the console or create the marker file; the default path
+is `<run_dir>/.manual_menu_ready_marker`, printed at startup).
+`etw_process_sampler` adds only the query-only external process/thread counter
+sampler; `etw_window_observer` adds only the GDI window observer;
+`etw_probe` adds only the UE4SS milestone probe (probe auto-stop works). Modes
+other than `full` require ETW (`-NoEtw` is rejected). The selected mode and
+per-component state are recorded in `manifest.json` under `capture_mode` and
+`capture.components`.
+
+**Target identity and multiple instances.** The collector records the target
+PID, full image path, parent PID, process creation time and launcher/child
+process tree at discovery. It refuses to continue if more than one process
+matches the target executable name/path, or if another Rebirth instance appears
+mid-capture. After collection it cross-checks the target PID and creation time
+across the process sampler, window ownership, probe outputs and ETW (including
+ETW process events for other Rebirth instances). Any mismatch or ambiguity sets
+`status = failed_ambiguous_instance` and skips combined analysis rather than
+silently mixing instances.
 
 **Elevation and existing WPR sessions.** WPR kernel/file/stack tracing requires an
 elevated process. If the launcher is not elevated and `-NoElevate` is not given it

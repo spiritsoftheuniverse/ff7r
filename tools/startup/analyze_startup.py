@@ -1122,12 +1122,20 @@ class StartupAnalyzer:
             "sample_interval_ms": s["sample_interval_ms"], "estimated_cpu_ms_used": s["estimated_cpu_ms_used"],
             "estimated_cpu_ms_source": "process_cpu_time_normalized_by_sample_share" if self.proc_analysis.get("process_cpu_total_s") else "samples_x_interval",
             "stack_coverage": {
+                "samples_total": s["sample_count"],
                 "samples_with_stack": s["samples_with_stack"],
                 "stack_coverage_fraction": s["stack_coverage_fraction"],
+                "captured_stack_samples": s.get("captured_stack_samples", s["samples_with_stack"]),
+                "ip_only_fallback_samples": s.get("ip_only_fallback_samples", 0),
+                "ip_only_fallback_fraction": s.get("ip_only_fallback_fraction"),
+                "no_stack_no_ip_samples": s.get("no_stack_no_ip_samples", 0),
+                "cswitch_total": (self.etw_meta.get("stack_coverage") or {}).get("cswitch_total"),
+                "cswitch_with_stack": (self.etw_meta.get("stack_coverage") or {}).get("cswitch_with_stack"),
+                "cswitch_stack_fraction": (self.etw_meta.get("stack_coverage") or {}).get("cswitch_stack_fraction"),
                 "frames_total": s["frames_total"], "frames_unresolved": s["frames_unresolved"],
                 "frame_resolution_fraction": s["frame_resolution_fraction"],
                 "leaf_unresolved_samples": s["leaf_unresolved_samples"],
-                "interpreter_note": "frame resolution uses image mappings valid at each event timestamp; unresolved frames are retained",
+                "interpreter_note": "stack_coverage counts only captured stacks; samples with only an instruction pointer are counted separately as ip_only_fallback_samples. Frame resolution uses image mappings valid at each event timestamp; unresolved frames are retained",
             },
             "unique_stack_signatures": s.get("unique_stack_signatures"),
             "unresolved_frames_retained": True,
@@ -1148,14 +1156,20 @@ class StartupAnalyzer:
 
     def build_thread_waits_payload(self) -> dict:
         main_tid = self.main_thread
-        waits = self.etw_threads.get("waits", [])
-        for w in waits:
-            w["t_ms_from_s00"] = self.rel_ms(w.get("start_ns"))
-            w["end_ms_from_s00"] = self.rel_ms(w.get("end_ns"))
-            w["is_main_candidate_thread"] = (w.get("tid") == main_tid)
+
+        def annotate(w):
+            w2 = dict(w)
+            w2["t_ms_from_s00"] = self.rel_ms(w2.get("start_ns"))
+            w2["end_ms_from_s00"] = self.rel_ms(w2.get("end_ns"))
+            w2["is_main_candidate_thread"] = (w2.get("tid") == main_tid)
+            return w2
+
+        waits = [annotate(w) for w in self.etw_threads.get("waits", [])]
+        main_waits = [annotate(w) for w in self.etw_threads.get("main_thread_waits", [])]
         # Main-thread waits first (critical path visibility), then by duration.
         waits_sorted = sorted(waits, key=lambda w: (0 if w.get("is_main_candidate_thread") else 1,
                                                     -float(w.get("duration_ms") or 0)))
+        sc = ((self.etw_meta or {}).get("stack_coverage") or {})
         return {
             "available": self.etw_threads.get("available", False),
             "source": "etw_cswitch_and_readythread" if self.etw_threads.get("available") else "unavailable",
@@ -1164,8 +1178,16 @@ class StartupAnalyzer:
             "main_thread_identification": self.main_thread_evidence,
             "phase_accounting_main_thread": self.etw_threads.get("main_thread_phases_ms", {}),
             "main_thread_totals_ms": self.etw_threads.get("main_thread_totals_ms", {}),
+            "thread_identity_model": self.etw_threads.get("thread_identity_model"),
+            "thread_lifetimes_considered": self.etw_threads.get("thread_lifetimes_considered"),
+            "tid_reuse_detected": self.etw_threads.get("tid_reuse_detected", []),
             "phase_threads": [t for t in self.etw_threads.get("threads", []) if t.get("is_main_candidate") or t.get("running_ms", 0) > 100],
             "top_waits": [{**w, "stack_functions": (w.get("stack_functions") or [])[:16]} for w in waits_sorted[:200]],
+            "main_thread_waits": main_waits[:250],
+            "main_thread_wait_ranking_note": "independent top main-thread waits by duration; not crowded out by global wait rankings",
+            "main_thread_wait_reason_ranking": self.etw_threads.get("main_thread_wait_reason_ranking", []),
+            "main_thread_blocking_functions": self.etw_threads.get("main_thread_blocking_functions", [])[:80],
+            "wait_phase_reconciliation": self.etw_threads.get("wait_phase_reconciliation", {}),
             "wait_count": self.etw_threads.get("wait_count", len(waits)),
             "blocked_ms_total": self.etw_threads.get("blocked_ms_total"),
             "distinct_wait_stack_signatures": self.etw_threads.get("distinct_wait_stack_signatures"),
@@ -1173,6 +1195,11 @@ class StartupAnalyzer:
             "resolved_signature_blocked_ms_coverage": self.etw_threads.get("resolved_signature_blocked_ms_coverage"),
             "no_stack_wait_count": self.etw_threads.get("no_stack_wait_count"),
             "no_stack_wait_ms": self.etw_threads.get("no_stack_wait_ms"),
+            "cswitch_stack_coverage": {
+                "cswitch_total": sc.get("cswitch_total"),
+                "cswitch_with_stack": sc.get("cswitch_with_stack"),
+                "cswitch_stack_fraction": sc.get("cswitch_stack_fraction"),
+            },
             "blocking_functions": self.etw_threads.get("blocking_functions", [])[:80],
             "thread_cpu_sampler": self.thread_cpu_analysis,
             "limitations": self.etw_threads.get("limitations", []) + [
@@ -1726,6 +1753,19 @@ class StartupAnalyzer:
                 "wake_dependency_count": len(self.etw_threads.get("dependencies", [])),
                 "etw_cswitch_events": self.etw_threads.get("events_cswitch"),
                 "etw_ready_events": self.etw_threads.get("events_ready"),
+                "thread_identity_model": self.etw_threads.get("thread_identity_model"),
+                "thread_lifetimes_considered": self.etw_threads.get("thread_lifetimes_considered"),
+                "tid_reuse_detected": self.etw_threads.get("tid_reuse_detected", []),
+                "wait_phase_reconciliation": self.etw_threads.get("wait_phase_reconciliation", {}),
+                "main_thread_wait_reason_ranking": self.etw_threads.get("main_thread_wait_reason_ranking", []),
+            },
+            "stack_coverage": {
+                "sample_count": self.etw_samples.get("sample_count"),
+                "captured_stack_samples": self.etw_samples.get("samples_with_stack"),
+                "sample_stack_fraction": self.etw_samples.get("stack_coverage_fraction"),
+                "ip_only_fallback_samples": self.etw_samples.get("ip_only_fallback_samples"),
+                "ip_only_fallback_fraction": self.etw_samples.get("ip_only_fallback_fraction"),
+                "extractor_stack_coverage": self.etw_meta.get("stack_coverage"),
             },
             "file_io_summary": self.etw_files.get("summary") if self.etw_files.get("available") else None,
             "frame_summary": {
@@ -1803,9 +1843,16 @@ class StartupAnalyzer:
         else:
             A("  - First GPU Present event: unresolved (no graphics ETW events).")
         if self.etw_samples.get("sample_count"):
+            _cov = self.etw_samples['stack_coverage_fraction'] or 0.0
+            _fb = self.etw_samples.get('ip_only_fallback_fraction') or 0.0
+            _sc = (self.etw_meta or {}).get("stack_coverage") or {}
             A(f"  - Native CPU sampling: {self.etw_samples['sample_count']} samples "
-              f"({self.etw_samples['samples_with_stack']} with stacks, stack coverage {self.etw_samples['stack_coverage_fraction']}); "
-              f"frame resolution {self.etw_samples['frame_resolution_fraction']}.")
+              f"({self.etw_samples['samples_with_stack']} with captured stacks, stack coverage "
+              f"{_cov * 100:.2f}%; {self.etw_samples.get('ip_only_fallback_samples', 0)} "
+              f"instruction-pointer-only fallback samples, {_fb * 100:.2f}%; "
+              f"CSwitch stack coverage {(_sc.get('cswitch_with_stack') or 0)}/{(_sc.get('cswitch_total') or 0)} "
+              f"({(_sc.get('cswitch_stack_fraction') or 0.0) * 100:.2f}%); "
+              f"frame resolution {self.etw_samples['frame_resolution_fraction']}).")
             black_win = None
             if self.window_analysis.get("first_sustained_nonblack_frame_ns") and self.window_analysis.get("window_created_observed_ns"):
                 black_win = (self.window_analysis["window_created_observed_ns"], self.window_analysis["first_sustained_nonblack_frame_ns"])
@@ -1900,10 +1947,17 @@ class StartupAnalyzer:
         A("## Native hotspots (statistical ETW CPU sampling)")
         A("")
         if self.etw_samples.get("sample_count"):
+            _cov = self.etw_samples['stack_coverage_fraction'] or 0.0
+            _fb = self.etw_samples.get('ip_only_fallback_fraction') or 0.0
+            _sc = (self.etw_meta or {}).get("stack_coverage") or {}
             A(f"- Samples: {self.etw_samples['sample_count']} (weight {self.etw_samples['sample_weight']}), "
-              f"stack coverage {self.etw_samples['samples_with_stack']}/{self.etw_samples['sample_count']}, "
+              f"captured-stack coverage {self.etw_samples['samples_with_stack']}/{self.etw_samples['sample_count']} "
+              f"({_cov * 100:.2f}%), instruction-pointer-only fallback "
+              f"{self.etw_samples.get('ip_only_fallback_samples', 0)} ({_fb * 100:.2f}%), "
               f"frame resolution {self.etw_samples['frame_resolution_fraction']}, estimated CPU base "
               f"{self.etw_samples['estimated_cpu_ms_used']} ms.")
+            A(f"- CSwitch stack coverage: {_sc.get('cswitch_with_stack')}/{_sc.get('cswitch_total')} "
+              f"({((_sc.get('cswitch_stack_fraction') or 0.0) * 100):.2f}%).")
             A("")
             A("| Function | RVA range | Inclusive % | Exclusive % | Est. excl. CPU ms | Main-thread samples | Module |")
             A("|---|---|---:|---:|---:|---:|---|")
@@ -1925,11 +1979,21 @@ class StartupAnalyzer:
         if ta.get("available"):
             A(f"- Main thread totals (ms): `{json.dumps(ta.get('main_thread_totals_ms'))}`")
             A(f"- CSwitch events: {ta.get('etw_cswitch_events')}, ReadyThread events: {ta.get('etw_ready_events')}, wake dependencies: {ta.get('wake_dependency_count')}")
+            A(f"- Thread identity model: `{ta.get('thread_identity_model')}`; threads with reused TIDs: `{ta.get('tid_reuse_detected')}`")
+            wpr = ta.get("wait_phase_reconciliation") or {}
+            if wpr:
+                A(f"- Wait/phase reconciliation: accounted blocked {wpr.get('main_blocked_accounted_ms')} ms vs direct clipped waits "
+                  f"{wpr.get('main_direct_wait_clipped_ms')} ms (delta {wpr.get('delta_ms')} ms)")
             A("")
             A("| Phase | running ms | ready ms | blocked ms | unknown ms |")
             A("|---|---:|---:|---:|---:|")
             for ph, d in (ta.get("phase_accounting") or {}).items():
                 A(f"| {ph} | {d.get('running', 0)} | {d.get('ready', 0)} | {d.get('blocked', 0)} | {d.get('unknown', 0)} |")
+            A("")
+            A("| Phase | main blocked accounted ms | main direct clipped waits ms | delta ms |")
+            A("|---|---:|---:|---:|")
+            for r in (wpr.get("phases") or []):
+                A(f"| {r.get('phase')} | {r.get('main_blocked_accounted_ms')} | {r.get('main_direct_wait_clipped_ms')} | {r.get('delta_ms')} |")
         else:
             A(f"- ETW thread state accounting unavailable: {self.etw_threads.get('reason')}. Per-thread CPU sampling deltas are in `thread_waits.json`; "
               "ready/blocked time is unknown (not inferred from process-wide CPU).")

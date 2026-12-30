@@ -174,7 +174,8 @@ local stopped = false
 
 local function emit(kind, data)
     seq = seq + 1
-    local ev = {kind=kind, seq=seq, run_id=run_id, clock=stamp(), data=data or {}}
+    local c = stamp()
+    local ev = {kind=kind, seq=seq, run_id=run_id, pid=c.pid, clock=c, data=data or {}}
     local f = io.open(events_path, 'ab')
     if f then
         f:write(json_encode(ev), '\n')
@@ -193,8 +194,10 @@ local function flush_samples()
 end
 
 local function write_status(extra)
+    local c = stamp()
     local st = {
         schema = 1, run_id = run_id, probe_version = 'startup-probe-1',
+        pid = c.pid,
         state = extra and extra.state or 'running',
         polls = state.polls,
         pending_skips = state.pending_skips,
@@ -207,7 +210,7 @@ local function write_status(extra)
         loading_cleared = extra and extra.loading_cleared or nil,
         menu_seen = extra and extra.menu_seen or nil,
         stable_polls = extra and extra.stable_polls or 0,
-        clock = stamp(),
+        clock = c,
         updated_unix_s = os.time(),
     }
     local tmp = status_path..'.tmp'

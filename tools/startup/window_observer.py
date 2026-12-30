@@ -128,7 +128,7 @@ def enum_windows_for_pid(pid: int) -> list[dict]:
                 "title": title_buf.value, "area": max(0, w * h),
                 "rect": [int(r.left), int(r.top), int(r.right), int(r.bottom)],
                 "client": [int(cr.left), int(cr.top), int(cr.right), int(cr.bottom)],
-                "owner_tid": int(tid),
+                "owner_tid": int(tid), "owner_pid": int(p.value),
             })
         except Exception:
             pass
@@ -344,6 +344,7 @@ class WindowObserver(threading.Thread):
         self.notes: list[str] = []
         self._window = None
         self._window_events = 0
+        self.owner_pid_mismatches = 0
 
     def _write(self, f, rec):
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
@@ -455,11 +456,15 @@ class WindowObserver(threading.Thread):
                         continue
                     rec.update({
                         "capture_ok": True, "method": used, "hwnd": hwnd, "owner_tid": main.get("owner_tid"),
+                        "owner_pid": main.get("owner_pid"),
                         "region": list(region), "foreground": foreground,
                         "mean_luma": round(mean, 3), "near_black_pct": round(near_pct, 3),
                         "frame_diff": round(diff, 3),
                         "max_luma": round(max(lumas), 2),
                     })
+                    if main.get("owner_pid") not in (None, self.pid):
+                        self.owner_pid_mismatches += 1
+                        rec["identity_mismatch"] = True
                     self.capture_ok += 1
                     self.capture_methods[used] = self.capture_methods.get(used, 0) + 1
                     self.first_frame_utc_ns = self.first_frame_utc_ns or utc
@@ -501,6 +506,7 @@ class WindowObserver(threading.Thread):
             if self.summary_path:
                 summary = {
                     "pid": self.pid,
+                    "owner_pid_mismatches": self.owner_pid_mismatches,
                     "samples": self.samples,
                     "capture_ok": self.capture_ok,
                     "capture_failures": self.capture_failures,

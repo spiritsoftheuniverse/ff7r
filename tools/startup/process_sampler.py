@@ -146,6 +146,59 @@ def find_game_processes(exe_name: str = "ff7rebirth_.exe") -> list[dict]:
     return [p for p in list_processes() if p["name"].lower() == lname]
 
 
+def process_image_path(pid: int) -> str | None:
+    """Full image path for a PID via QueryFullProcessImageNameW (query-only)."""
+    try:
+        k32 = _k32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            fn = getattr(k32, "QueryFullProcessImageNameW", None)
+            if fn is None:
+                return None
+            fn.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            fn.restype = wintypes.BOOL
+            if not fn(h, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            _k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def process_alive(pid: int) -> bool:
+    """True if the PID exists and is not exited (uses query-only handles)."""
+    try:
+        h = open_process(int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if not _k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return int(code.value) == STILL_ACTIVE
+        finally:
+            _k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def describe_process(pid: int, name: str | None = None) -> dict:
+    """Identity evidence for a candidate target process."""
+    return {
+        "pid": int(pid),
+        "name": name,
+        "image_path": process_image_path(pid),
+        "creation_time_utc_ns": process_creation_utc_ns(pid),
+        "alive": process_alive(pid),
+    }
+
+
 def open_process(pid: int):
     h = _k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not h:
