@@ -7,7 +7,8 @@ param(
     [ValidateRange(20, 3600)][int]$TimeoutSeconds = 300,
     [string]$OutDir = '',
     [string]$Exe = 'F:\SteamLibrary\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\ff7rebirth_.exe',
-    [ValidateSet('direct', 'steam')][string]$LaunchMode = 'direct',
+    [ValidateSet('direct', 'steam')][string]$LaunchMode = 'steam',
+    [switch]$ManualLaunch,
     [ValidateRange(20, 1000)][int]$ProcessIntervalMs = 100,
     [ValidateRange(50, 2000)][int]$ThreadIntervalMs = 250,
     [ValidateRange(100, 2000)][int]$WindowIntervalMs = 250,
@@ -54,6 +55,7 @@ if (!$isAdmin -and !$NoElevate -and !$DryRun -and !$ElevatedChild) {
     if ($NoWindowObserve) { $argTokens += '-NoWindowObserve' }
     if ($WindowAutoStop) { $argTokens += '-WindowAutoStop' }
     if ($KeepThumbnails) { $argTokens += '-KeepThumbnails' }
+    if ($ManualLaunch) { $argTokens += '-ManualLaunch' }
     if ($ManualMarkerFile) { $argTokens += @('-ManualMarkerFile', $ManualMarkerFile) }
     if ($AllowRunning) { $argTokens += '-AllowRunning' }
     if ($KeepProbe) { $argTokens += '-KeepProbe' }
@@ -100,6 +102,7 @@ try {
     if ($NoWindowObserve) { $pyArgs += '--no-window-observe' }
     if ($WindowAutoStop) { $pyArgs += '--window-auto-stop' }
     if ($KeepThumbnails) { $pyArgs += '--keep-thumbnails' }
+    if ($ManualLaunch) { $pyArgs += '--manual-launch' }
     if ($ManualMarkerFile) { $pyArgs += @('--manual-marker-file', $ManualMarkerFile) }
     if ($DryRun) { $pyArgs += '--dry-run' }
     if ($AllowRunning) { $pyArgs += '--allow-running' }

@@ -62,6 +62,7 @@ class AmbiguousTargetError(RuntimeError):
 def resolve_capture_components(args) -> dict:
     """Map a diagnostic capture mode to independently enabled collector components."""
     mode = getattr(args, "capture_mode", None) or "full"
+    manual_launch = bool(getattr(args, "manual_launch", False))
     if mode not in CAPTURE_MODES:
         raise ValueError(f"unknown capture mode: {mode}")
     if mode == "full":
@@ -71,23 +72,29 @@ def resolve_capture_components(args) -> dict:
             "process_sampler": True,
             "window_observer": not bool(args.no_window_observe),
             "probe": args.probe_configuration in ("auto", "ue4ss"),
-            "window_auto_stop": bool(args.window_auto_stop),
-            "manual_readiness_required": (args.probe_configuration == "external_only"),
+            "window_auto_stop": bool(args.window_auto_stop) and not manual_launch,
+            "manual_readiness_required": (args.probe_configuration == "external_only") or manual_launch,
+            "manual_launch": manual_launch,
         }
     if args.no_etw:
         raise ValueError("capture modes other than 'full' require ETW; remove --no-etw")
     window_observer = mode in ("etw_window_observer",) and not bool(args.no_window_observe)
     manual_required = mode in ("etw_only", "etw_process_sampler", "etw_window_observer")
-    if mode == "etw_window_observer" and args.window_auto_stop and window_observer:
+    window_auto_stop = bool(args.window_auto_stop) and window_observer and not manual_launch
+    if mode == "etw_window_observer" and args.window_auto_stop and window_observer and not manual_launch:
         manual_required = False
+    if manual_launch:
+        manual_required = True
+        window_auto_stop = False
     return {
         "mode": mode,
         "etw": True,
         "process_sampler": mode in ("etw_process_sampler",),
         "window_observer": window_observer,
         "probe": mode in ("etw_probe",),
-        "window_auto_stop": bool(args.window_auto_stop) and window_observer,
+        "window_auto_stop": window_auto_stop,
         "manual_readiness_required": manual_required,
+        "manual_launch": manual_launch,
     }
 
 
@@ -95,15 +102,23 @@ def _norm_path(p: str | None) -> str:
     return os.path.normcase(os.path.abspath(p)) if p else ""
 
 
+REBIRTH_LAUNCHER_NAME = "ff7rebirth.exe"
+STEAM_PROCESS_NAMES = ("steam.exe", "steamwebhelper.exe")
+
+
 def _find_ambiguous_instances(exe: Path, target_pid: int | None = None) -> list[dict]:
-    """Other live processes with the same executable name/path (identity ambiguity)."""
+    """Other live gameplay processes with the same executable name (identity ambiguity).
+
+    The Steam bootstrap launcher (``ff7rebirth.exe``) is deliberately not counted
+    here: it is a legitimate launcher ancestor, not a duplicate gameplay process.
+    """
     exe_name = exe.name.lower()
     exe_path = _norm_path(str(exe))
     out = []
     for p in list_processes():
         if p["name"].lower() != exe_name:
             continue
-        if target_pid is not None and p["pid"] == target_pid:
+        if target_pid is not None and int(p["pid"]) == int(target_pid):
             continue
         path = process_image_path(p["pid"])
         # If the image path cannot be read (process exiting/denied) still report
@@ -112,6 +127,108 @@ def _find_ambiguous_instances(exe: Path, target_pid: int | None = None) -> list[
             continue
         out.append({"pid": p["pid"], "ppid": p["ppid"], "name": p["name"], "image_path": path})
     return out
+
+
+def find_running_rebirth_processes(exe: Path) -> list[dict]:
+    """All live Rebirth gameplay or launcher processes (preflight running check)."""
+    names = {exe.name.lower(), REBIRTH_LAUNCHER_NAME}
+    out = []
+    for p in list_processes():
+        if p["name"].lower() not in names:
+            continue
+        out.append({"pid": int(p["pid"]), "ppid": int(p["ppid"]), "name": p["name"],
+                    "image_path": process_image_path(p["pid"])})
+    return out
+
+
+def resolve_process_ancestry(target_pid: int, snapshot: list[dict] | None = None,
+                             max_depth: int = 16) -> list[dict]:
+    """Walk parent links from target_pid upward using a process snapshot."""
+    snap = list_processes() if snapshot is None else snapshot
+    by_pid = {int(p["pid"]): p for p in snap}
+    chain = []
+    seen = set()
+    cur = by_pid.get(int(target_pid))
+    while cur is not None and int(cur["pid"]) not in seen and len(chain) < max_depth:
+        rec = {"pid": int(cur["pid"]), "ppid": int(cur.get("ppid") or 0),
+               "name": cur.get("name"), "threads": cur.get("threads")}
+        rec["image_path"] = (cur.get("image_path") if "image_path" in cur
+                             else process_image_path(rec["pid"]))
+        chain.append(rec)
+        seen.add(rec["pid"])
+        ppid = rec["ppid"]
+        if ppid in (0, 4):
+            break
+        cur = by_pid.get(ppid)
+    return chain
+
+
+def classify_launch_relationship(target_pid: int, exe_path: str, launch_mode: str,
+                                 snapshot: list[dict] | None = None) -> dict:
+    """Resolve target gameplay child, legitimate Steam/launcher ancestry and duplicates.
+
+    Returns a structured relationship record; callers decide whether to refuse the
+    capture.  Only gameplay processes (same executable name as the target, e.g.
+    ``ff7rebirth_.exe``) other than target_pid are duplicate gameplay instances.
+    The distinct Steam bootstrap ``ff7rebirth.exe`` and Steam processes are
+    legitimate ancestors.
+    """
+    snap = list_processes() if snapshot is None else snapshot
+    by_pid = {int(p["pid"]): p for p in snap}
+    target_proc = by_pid.get(int(target_pid))
+    chain = resolve_process_ancestry(int(target_pid), snap)
+    gameplay_name = os.path.basename(exe_path).lower()
+    expected_path = _norm_path(exe_path)
+    target_node = chain[0] if chain else {
+        "pid": int(target_pid), "ppid": int((target_proc or {}).get("ppid") or 0),
+        "name": (target_proc or {}).get("name"), "image_path": process_image_path(int(target_pid)),
+    }
+    target_path = target_node.get("image_path")
+    path_matches = bool(target_path) and _norm_path(target_path) == expected_path
+    duplicate_gameplay = []
+    for p in snap:
+        if int(p["pid"]) == int(target_pid):
+            continue
+        if str(p.get("name") or "").lower() != gameplay_name:
+            continue
+        p_path = (p.get("image_path") if "image_path" in p else process_image_path(int(p["pid"])))
+        duplicate_gameplay.append({
+            "pid": int(p["pid"]), "ppid": int(p.get("ppid") or 0),
+            "name": p.get("name"), "image_path": p_path,
+        })
+    launcher_processes = [n for n in chain[1:] if str(n.get("name") or "").lower() == REBIRTH_LAUNCHER_NAME]
+    steam_ancestors = [n for n in chain[1:] if str(n.get("name") or "").lower() in STEAM_PROCESS_NAMES]
+    return {
+        "target": target_node,
+        "gameplay_child": {"pid": int(target_pid), "name": target_node.get("name"),
+                           "image_path": target_path},
+        "process_chain": chain,
+        "launcher_process": launcher_processes[0] if launcher_processes else None,
+        "steam_ancestors": steam_ancestors,
+        "steam_lineage_verified": bool(steam_ancestors),
+        "launcher_relationship_resolved": bool(launcher_processes or steam_ancestors),
+        "legitimate_launcher_present": bool(launcher_processes or steam_ancestors),
+        "gameplay_image_path_matches_expected": path_matches,
+        "expected_gameplay_path": exe_path,
+        "duplicate_gameplay_instances": duplicate_gameplay,
+        "duplicate_gameplay_instance_detected": bool(duplicate_gameplay),
+        "launch_mode": launch_mode,
+    }
+
+
+def validate_launch_relationship(rel: dict, launch_mode: str) -> None:
+    """Raise AmbiguousTargetError when identity/duplicates/Steam lineage are invalid."""
+    if rel.get("duplicate_gameplay_instance_detected"):
+        raise AmbiguousTargetError(
+            "duplicate gameplay instances observed: " +
+            ", ".join(f"pid={d['pid']} name={d['name']}" for d in rel["duplicate_gameplay_instances"]))
+    if not rel.get("gameplay_image_path_matches_expected"):
+        raise AmbiguousTargetError(
+            f"gameplay executable identity mismatch: target={rel.get('gameplay_child')} expected={rel.get('expected_gameplay_path')}")
+    if launch_mode in ("steam", "manual_launch") and not rel.get("steam_lineage_verified"):
+        raise AmbiguousTargetError(
+            "target gameplay process has no verifiable Steam/launcher ancestry: " +
+            " -> ".join(f"{n['name']}({n['pid']})" for n in (rel.get("process_chain") or [])))
 
 _print_lock = threading.Lock()
 _log_file = None
@@ -458,6 +575,7 @@ def augment_identity_with_etw(identity: dict, run_dir: Path, manifest: dict) -> 
     meta = read_json(run_dir / RUN_FILES["etw_meta"], {}) or {}
     ev_path = run_dir / RUN_FILES["etw_events"]
     process_start = False
+    target_start_ns = None
     target_stop = None
     other_instances = []
     eth = {
@@ -496,12 +614,16 @@ def augment_identity_with_etw(identity: dict, run_dir: Path, manifest: dict) -> 
                     if pid == target_pid:
                         if ev.get("op") == "start":
                             process_start = True
+                            if target_start_ns is None or t < target_start_ns:
+                                target_start_ns = t
                         elif ev.get("op") == "stop":
                             target_stop = t
                     elif lo <= t <= hi:
                         other_instances.append({"pid": pid, "op": ev.get("op"), "t_ns": t,
                                                 "name": ev.get("name")})
         eth["target_process_start_observed"] = process_start
+        eth["target_process_start_utc_ns"] = target_start_ns
+        eth["target_process_stop_utc_ns"] = target_stop
         eth["other_rebirth_instances"] = other_instances[:20]
         ambiguous = bool(other_instances)
         eth["consistent"] = bool(eth["pid_matches_target"] and process_start)
@@ -539,6 +661,7 @@ def capture(args) -> int:
         "selected": mode_components["mode"],
         "components": {k: v for k, v in mode_components.items() if k not in ("mode", "manual_readiness_required")},
         "manual_readiness_required": bool(mode_components["manual_readiness_required"]),
+        "manual_launch": bool(mode_components.get("manual_launch")),
         "available_modes": list(CAPTURE_MODES),
     }
     manifest["scenario"]["requested"] = {
@@ -575,11 +698,13 @@ def capture(args) -> int:
         manifest["unresolved"] = ["executable missing"]
         save_manifest()
         return 2
-    running = find_game_processes(exe.name)
-    if running and not args.allow_running:
-        say(f"ERROR: Rebirth is already running (pid {running[0]['pid']}). Close it first.")
+    running = find_running_rebirth_processes(exe)
+    if running and (not args.allow_running or args.manual_launch):
+        desc = ", ".join(f"{p['name']}(pid={p['pid']})" for p in running[:5])
+        say(f"ERROR: Rebirth is already running ({desc}). Close it first.")
         manifest["status"] = "failed_preflight"
-        manifest["unresolved"] = ["game already running; capture requires a fresh launch"]
+        manifest["unresolved"] = ["game/launcher already running; capture requires a fresh launch"]
+        manifest["preflight_running"] = running
         save_manifest()
         return 2
 
@@ -609,6 +734,7 @@ def capture(args) -> int:
     manifest["capture"] = {
         "probe_version": PROBE_VERSION,
         "mode": mode_components["mode"],
+        "manual_launch": bool(getattr(args, "manual_launch", False)),
         "components": {
             "etw": mode_components["etw"],
             "process_sampler": mode_components["process_sampler"],
@@ -727,34 +853,60 @@ def capture(args) -> int:
     t_launch = time.perf_counter()
 
     try:
-        # ---------------- launch ----------------
-        ts("launch_dispatch_begin", method=args.launch_mode, note="launch request issued; NOT process creation")
+        # ---------------- launch / manual-launch prompt ----------------
+        manual_launch = bool(mode_components.get("manual_launch"))
         proc = None
         launched_pid = None
-        if args.launch_mode == "steam":
-            try:
-                os.startfile(args.steam_uri)
-                launch_rec = ts("launch_dispatched", method="steam_uri", uri=args.steam_uri)
-            except Exception as e:
-                errors.append(f"steam launch failed: {e}")
-                raise
+        effective_launch_mode = "manual_launch" if manual_launch else args.launch_mode
+        if manual_launch:
+            ts("manual_launch_prompt", note="ETW collection active before user Steam launch")
+            say("Launch FINAL FANTASY VII REBIRTH from your Steam library now.")
+            launch_rec = ts("manual_launch_wait_begin", method="manual_steam_uri",
+                            steam_appid="2909400", note="collector does not launch the executable directly")
+            manifest["launch"] = {
+                "method": "manual_launch",
+                "dispatched": None,
+                "prompt": launch_rec,
+                "steam_appid": "2909400",
+                "direct_launch_performed": False,
+                "note": ("user launches through Steam; collector anchors S00 to the actual "
+                         "Steam-launched gameplay process creation event"),
+            }
         else:
-            proc = subprocess.Popen([str(exe)], cwd=str(exe_dir))
-            launched_pid = proc.pid
-            launch_rec = ts("launch_dispatched", method="direct_exe", exe=str(exe), launcher_child_pid=proc.pid)
-        manifest["launch"] = {"method": args.launch_mode, "dispatched": launch_rec,
-                              "launcher_child_pid": launched_pid,
-                              "note": "launch dispatch time is not process creation time"}
+            ts("launch_dispatch_begin", method=args.launch_mode, note="launch request issued; NOT process creation")
+            if args.launch_mode == "steam":
+                try:
+                    os.startfile(args.steam_uri)
+                    launch_rec = ts("launch_dispatched", method="steam_uri", uri=args.steam_uri,
+                                    steam_appid="2909400")
+                except Exception as e:
+                    errors.append(f"steam launch failed: {e}")
+                    raise
+            else:
+                say("WARNING: direct executable launch bypasses Steam AppID 2909400; prefer -LaunchMode steam")
+                proc = subprocess.Popen([str(exe)], cwd=str(exe_dir))
+                launched_pid = proc.pid
+                launch_rec = ts("launch_dispatched", method="direct_exe", exe=str(exe), launcher_child_pid=proc.pid)
+            manifest["launch"] = {"method": args.launch_mode, "dispatched": launch_rec,
+                                  "launcher_child_pid": launched_pid,
+                                  "direct_launch_performed": args.launch_mode == "direct",
+                                  "note": "launch dispatch time is not process creation time"}
 
         # ---------------- find process (unique, identity-checked) ----------------
-        say("Waiting for Rebirth process (ff7rebirth_.exe)...")
-        deadline_find = time.perf_counter() + 90
+        if manual_launch:
+            say("Waiting for the Steam-launched Rebirth gameplay process (ff7rebirth_.exe)...")
+            say("  (the collector will not launch ff7rebirth.exe or ff7rebirth_.exe directly)")
+        else:
+            say("Waiting for Rebirth gameplay process (ff7rebirth_.exe)...")
+        wait_seconds = args.timeout if manual_launch else 90
+        deadline_find = time.perf_counter() + wait_seconds
         found = []
         while time.perf_counter() < deadline_find:
             found = find_game_processes(exe.name)
             if found:
                 break
-            if args.launch_mode == "direct" and proc is not None and proc.poll() is not None and proc.returncode not in (0, None):
+            if (not manual_launch and args.launch_mode == "direct" and proc is not None and
+                    proc.poll() is not None and proc.returncode not in (0, None)):
                 # Direct launch exited immediately; try Steam once as a fallback.
                 errors.append(f"direct launch exited early with code {proc.returncode}; trying Steam launch")
                 say(f"Direct launch exited early ({proc.returncode}); falling back to Steam launch")
@@ -762,9 +914,10 @@ def capture(args) -> int:
                     os.startfile(args.steam_uri)
                 except Exception as e:
                     errors.append(f"steam fallback failed: {e}")
+                launched_pid = None
                 break
             time.sleep(0.02)
-        if not found and args.launch_mode == "direct":
+        if not found and not manual_launch and args.launch_mode == "direct":
             deadline_find = time.perf_counter() + 30
             while time.perf_counter() < deadline_find:
                 found = find_game_processes(exe.name)
@@ -772,25 +925,39 @@ def capture(args) -> int:
                     break
                 time.sleep(0.03)
         if not found:
-            raise RuntimeError("Rebirth process was not observed within the launch timeout")
+            raise RuntimeError(
+                "Steam-launched Rebirth gameplay process was not observed within the launch timeout"
+                if manual_launch else "Rebirth process was not observed within the launch timeout")
         if len(found) > 1:
             raise AmbiguousTargetError(
-                "multiple Rebirth processes observed at discovery: " +
+                "multiple gameplay instances observed at discovery: " +
                 ", ".join(f"pid={p['pid']} ppid={p['ppid']}" for p in found))
         process_pid = int(found[0]["pid"])
-        if launched_pid is not None and process_pid != launched_pid:
+        if not manual_launch and launched_pid is not None and process_pid != launched_pid:
             if process_alive(launched_pid):
                 raise AmbiguousTargetError(
                     f"launched child pid={launched_pid} is still alive but candidate target is pid={process_pid}")
-        image_path = process_image_path(process_pid)
-        if image_path is not None and _norm_path(image_path) != _norm_path(str(exe)):
-            raise AmbiguousTargetError(
-                f"candidate pid={process_pid} image path mismatch: {image_path!r} != {str(exe)!r}")
+        # Resolve launcher/child relationship + duplicates on a consistent snapshot.
+        snapshot = list_processes()
+        relationship = classify_launch_relationship(process_pid, str(exe), effective_launch_mode, snapshot)
+        # Allow a short grace period for Steam/launcher ancestry to become visible.
+        if effective_launch_mode in ("steam", "manual_launch") and not relationship.get("steam_lineage_verified"):
+            for _ in range(40):
+                time.sleep(0.05)
+                snapshot = list_processes()
+                relationship = classify_launch_relationship(process_pid, str(exe), effective_launch_mode, snapshot)
+                if relationship.get("steam_lineage_verified"):
+                    break
+        validate_launch_relationship(relationship, effective_launch_mode)
+        image_path = relationship["gameplay_child"].get("image_path") or process_image_path(process_pid)
         found_qpc = qpc_now()
         creation_ns = process_creation_utc_ns(process_pid)
         ts("process_observed", pid=process_pid, process_creation_utc_ns=creation_ns,
-           poll_uncertainty_ms=30, note="first launcher poll that saw the process; NOT exact creation time")
-        ppid = found[0].get("ppid")
+           poll_uncertainty_ms=30,
+           note=("first poll that observed the Steam-launched gameplay child; S00 anchors to the ETW "
+                 "process start event for this PID" if manual_launch else
+                 "first launcher poll that saw the process; NOT exact creation time"))
+        ppid = relationship["target"].get("ppid", found[0].get("ppid"))
         manifest["process"] = {
             "pid": process_pid,
             "ppid": ppid,
@@ -802,16 +969,31 @@ def capture(args) -> int:
             "first_observed_poll_uncertainty_ms": 30,
             "process_name": exe.name,
             "launcher_child_pid": launched_pid,
-            "launch_method": args.launch_mode,
+            "launch_method": effective_launch_mode,
+            "manual_launch": manual_launch,
+            "steam_lineage_verified": bool(relationship.get("steam_lineage_verified")),
+            "launcher_process_pid": (relationship.get("launcher_process") or {}).get("pid"),
+            "s00_anchor_basis": "etw_process_start_event_for_target_gameplay_pid",
         }
         manifest["launch"]["launcher_process_tree_hint"] = [
-            {"pid": p["pid"], "ppid": p["ppid"], "name": p["name"]} for p in list_processes()
+            {"pid": p["pid"], "ppid": p["ppid"], "name": p["name"]} for p in snapshot
             if p["name"].lower() in ("steam.exe", "steamwebhelper.exe", "ff7rebirth_.exe", "ff7rebirth.exe")
             or p["pid"] == process_pid or p["pid"] == (launched_pid or -1) or p["pid"] == (ppid or -1)
         ][:40]
+        manifest["launch"]["relationship"] = relationship
+        manifest["launch"]["target_process_chain"] = relationship["process_chain"]
+        manifest["launch"]["launcher_process"] = relationship["launcher_process"]
+        manifest["launch"]["steam_ancestors"] = relationship["steam_ancestors"]
+        manifest["launch"]["duplicate_gameplay_instances"] = relationship["duplicate_gameplay_instances"]
+        manifest["launch"]["manual_launch"] = manual_launch
+        manifest["launch"]["direct_launch_performed"] = (not manual_launch and args.launch_mode == "direct")
         manifest["launch"]["target_identity_at_discovery"] = describe_process(process_pid, exe.name)
         save_manifest()
         say(f"Process observed: pid={process_pid}, created {manifest['process']['creation_time_utc']}, path={image_path}")
+        if relationship.get("launcher_process"):
+            lp = relationship["launcher_process"]
+            say(f"Resolved launcher: {lp.get('name')} pid={lp.get('pid')}, parent chain: " +
+                " <- ".join(f"{n.get('name')}({n.get('pid')})" for n in relationship.get("process_chain") or []))
         ts("collectors_starting", pid=process_pid, mode=mode_components["mode"],
            components={k: mode_components[k] for k in ("etw", "process_sampler", "window_observer", "probe")})
 
@@ -830,7 +1012,10 @@ def capture(args) -> int:
 
         # ---------------- wait loop ----------------
         say("Startup capture active. Waiting for readiness...")
-        if not probe_effective:
+        if mode_components.get("manual_launch"):
+            say("  (ManualLaunch: capture continues until you mark menu readiness; press ENTER here or "
+                "create the marker file when the main menu is visible)")
+        elif not probe_effective:
             say("  (probe not active: automatic menu-object readiness unavailable; press ENTER here when the "
                 "main menu is visible to record a user-observed marker, or wait for timeout)")
         else:
@@ -889,9 +1074,11 @@ def capture(args) -> int:
                 if isinstance(st, dict):
                     probe_status = st
                     if st.get("state") == "error":
-                        stop_reason = "probe_error"
-                        break
-                    if st.get("state") == "menu_ready" and st.get("menu_ready_auto") and not probe_ready_seen:
+                        if not mode_components.get("manual_launch"):
+                            stop_reason = "probe_error"
+                            break
+                    if (st.get("state") == "menu_ready" and st.get("menu_ready_auto") and
+                            not probe_ready_seen and not mode_components.get("manual_launch")):
                         probe_ready_seen = True
                         probe_ready_t = nowt
                         ts("probe_menu_object_ready", note="menu-object stability heuristic; visibility not proven")
@@ -899,7 +1086,9 @@ def capture(args) -> int:
                             stop_reason = "probe_menu_object_stable"
                             break
             # Combined auto-stop: probe menu-object stability AND screen pixels stable/non-black.
-            if probe_ready_seen and mode_components["window_observer"] and nowt - last_window_read >= 0.25:
+            # ManualLaunch always waits for the user's readiness marker instead.
+            if (probe_ready_seen and mode_components["window_observer"]
+                    and not mode_components.get("manual_launch") and nowt - last_window_read >= 0.25):
                 last_window_read = nowt
                 try:
                     lines = read_jsonl(run_dir / RUN_FILES["window_timeline"])
@@ -1118,6 +1307,13 @@ def capture(args) -> int:
     if manifest.get("target_identity") is not None:
         identity = augment_identity_with_etw(manifest["target_identity"], run_dir, manifest)
         manifest["target_identity"] = identity
+        _eth = identity.get("etw") or {}
+        if _eth.get("target_process_start_observed"):
+            manifest.setdefault("process", {})["etw_process_start_utc_ns"] = _eth.get("target_process_start_utc_ns")
+            manifest["process"]["s00_anchor_basis"] = "etw_process_start_event_for_target_gameplay_pid"
+            manifest["process"]["s00_anchor_note"] = (
+                "S00 anchored to the ETW kernel ProcessStart event of the validated gameplay PID "
+                f"{manifest.get('process', {}).get('pid')} (launcher process start is not S00)")
         if not identity.get("consistent") or identity.get("ambiguous"):
             errors.append("target identity invalid after ETW check: inconsistent=" +
                           ",".join(identity.get("inconsistent_sources") or []) +
@@ -1216,8 +1412,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", default=str(ROOT / "captures" / "startup"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--exe", default=str(DEFAULT_EXE))
-    p.add_argument("--launch-mode", choices=["direct", "steam"], default="direct")
+    p.add_argument("--launch-mode", choices=["direct", "steam"], default="steam",
+                   help="automatic launch path; defaults to Steam AppID 2909400 URI (direct is legacy/opt-in)")
     p.add_argument("--steam-uri", default=DEFAULT_STEAM_URI)
+    p.add_argument("--manual-launch", action="store_true",
+                   help="start ETW first, prompt the user to launch through Steam, wait for the gameplay child; never launches the executable directly")
     p.add_argument("--mod-configuration", choices=["auto", "full", "ue4ss_only", "vanilla"], default="auto")
     p.add_argument("--cache-condition", choices=["unknown", "warm", "post_reboot"], default="unknown")
     p.add_argument("--probe-configuration", choices=["auto", "ue4ss", "external_only"], default="auto")

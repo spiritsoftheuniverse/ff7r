@@ -65,6 +65,11 @@ Common options:
 .\STARTUP_CAPTURE.ps1 -CaptureMode etw_probe              # ETW + UE4SS milestone probe
 .\STARTUP_CAPTURE.ps1                                     # full collection (all components)
 
+# Manual Steam launch: start elevated ETW first, then launch from your Steam library
+.\STARTUP_CAPTURE.ps1 -CaptureMode etw_only -ManualLaunch
+.\STARTUP_CAPTURE.ps1 -CaptureMode full -ManualLaunch
+# (automatic launch now defaults to Steam AppID 2909400 via steam://rungameid/2909400)
+
 # Offline re-analysis of existing captured evidence (no elevation, no capture repeat)
 .\STARTUP_ANALYZE.ps1 -Latest
 .\STARTUP_ANALYZE.ps1 -RunDir .\captures\startup\<run_id>
@@ -97,6 +102,21 @@ sampler; `etw_window_observer` adds only the GDI window observer;
 other than `full` require ETW (`-NoEtw` is rejected). The selected mode and
 per-component state are recorded in `manifest.json` under `capture_mode` and
 `capture.components`.
+
+**Manual Steam launch (`-ManualLaunch`).** Preflight refuses to continue if any
+Rebirth gameplay or launcher process is already running. The collector then
+starts elevated ETW (and any components selected by `-CaptureMode`), prints
+`Launch FINAL FANTASY VII REBIRTH from your Steam library now.`, and waits for the
+user to launch the game from Steam. It never launches `ff7rebirth.exe` or
+`ff7rebirth_.exe` directly in manual mode. When the gameplay process appears it
+resolves the game-launcher (`ff7rebirth.exe`) / gameplay-child
+(`ff7rebirth_.exe`) / Steam (`steam.exe`/`steamwebhelper.exe`) ancestry,
+validates the gameplay executable path, rejects duplicate gameplay instances,
+and anchors S00 to the ETW ProcessStart event of the validated gameplay PID.
+Collection continues until the user marks menu readiness (ENTER or marker file),
+then stops ETW and performs offline analysis normally. Automatic launch likewise
+defaults to the Steam AppID 2909400 URI rather than the executable; `-LaunchMode
+direct` is retained only as an explicit legacy option.
 
 **Target identity and multiple instances.** The collector records the target
 PID, full image path, parent PID, process creation time and launcher/child
