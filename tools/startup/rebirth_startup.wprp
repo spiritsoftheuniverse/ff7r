@@ -1,0 +1,100 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- RebirthStartupProbe WPR profile.
+     Bounded file-mode profile: kernel process/thread lifetimes, loader, CPU sampling with
+     stacks, context-switch and ready-thread events, disk/file IO, hard faults, plus
+     graphics/window manifest providers.  Started by STARTUP_CAPTURE.ps1 before Rebirth
+     launches and stopped when the owned recording is complete. -->
+<WindowsPerformanceRecorder Version="1.0" Author="spiritsoftheuniverse/ff7r">
+  <Profiles>
+    <SystemCollector Id="StartupSystemCollector" Name="RebirthStartup Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="128" />
+      <MaximumFileSize Value="2048" />
+      <FileMax Value="8" />
+    </SystemCollector>
+    <EventCollector Id="StartupEventCollector" Name="RebirthStartup Event Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+      <MaximumFileSize Value="1024" />
+      <FileMax Value="8" />
+    </EventCollector>
+    <SystemProvider Id="StartupSystemProvider">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="IdealProcessor" />
+        <Keyword Value="Loader" />
+        <Keyword Value="MemoryInfo" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+        <Keyword Value="ThreadPriority" />
+        <Keyword Value="DiskIO" />
+        <Keyword Value="FileIO" />
+        <Keyword Value="FileIOInit" />
+        <Keyword Value="HardFaults" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="CSwitch" />
+        <Stack Value="ReadyThread" />
+        <Stack Value="SampledProfile" />
+        <Stack Value="PagefaultHard" />
+      </Stacks>
+    </SystemProvider>
+    <EventProvider Id="EventProvider_DXGI" Name="Microsoft-Windows-DXGI" NonPagedMemory="true" Level="5">
+      <Keywords>
+        <Keyword Value="0xffffffffffffffff" />
+      </Keywords>
+    </EventProvider>
+    <EventProvider Id="EventProvider_D3D9" Name="Microsoft-Windows-D3D9" NonPagedMemory="true" Level="5">
+      <Keywords>
+        <Keyword Value="0xffffffffffffffff" />
+      </Keywords>
+    </EventProvider>
+    <EventProvider Id="EventProvider_DxgKrnl" Name="Microsoft-Windows-DxgKrnl" NonPagedMemory="true" Level="5">
+      <Keywords>
+        <Keyword Value="0x0000000000000277" />
+      </Keywords>
+    </EventProvider>
+    <EventProvider Id="EventProvider_Win32k" Name="Microsoft-Windows-Win32k" NonPagedMemory="true" Level="4">
+      <Keywords>
+        <Keyword Value="0x0000000000000001" />
+      </Keywords>
+    </EventProvider>
+    <Profile Id="RebirthStartup.Verbose.File" Name="RebirthStartup" Description="Rebirth startup analysis (bounded file mode)" LoggingMode="File" DetailLevel="Verbose">
+      <ProblemCategories>
+        <ProblemCategory Value="Resource Analysis" />
+      </ProblemCategories>
+      <Collectors>
+        <SystemCollectorId Value="StartupSystemCollector">
+          <SystemProviderId Value="StartupSystemProvider" />
+        </SystemCollectorId>
+        <EventCollectorId Value="StartupEventCollector">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_DXGI" />
+            <EventProviderId Value="EventProvider_D3D9" />
+            <EventProviderId Value="EventProvider_DxgKrnl" />
+            <EventProviderId Value="EventProvider_Win32k" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+      <TraceMergeProperties>
+        <TraceMergeProperty Id="StartupTraceMergeProperties" Name="BaseTraceMergeProperties">
+          <DeletePreMergedTraceFiles Value="true" />
+          <FileCompression Value="false" />
+          <InjectOnly Value="false" />
+          <SkipMerge Value="false" />
+          <CustomEvents>
+            <CustomEvent Value="ImageId" />
+            <CustomEvent Value="BuildInfo" />
+            <CustomEvent Value="VolumeMapping" />
+            <CustomEvent Value="EventMetadata" />
+            <CustomEvent Value="PerfTrackMetadata" />
+            <CustomEvent Value="NetworkInterface" />
+          </CustomEvents>
+        </TraceMergeProperty>
+      </TraceMergeProperties>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
+

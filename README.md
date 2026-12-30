@@ -617,3 +617,11 @@ The successful F8 trial is now available as a separate, automatically
 activated 4x (configurable 1–8x) UE4SS mod. See [installation, local ZIP
 packaging, compatibility and uninstall](FAST_COMBAT_SWITCHING.md).
 Do not install alongside UnrealProbe.
+
+## Startup profiler (RebirthStartupProbe)
+
+See [STARTUP_PROFILING.md](STARTUP_PROFILING.md) for the one-command startup
+capture/analyzer (.\STARTUP_CAPTURE.ps1), scenario comparison
+(.\STARTUP_COMPARE.ps1), evidence bundle layout, ETW/TraceEvent native hotspot
+pipeline and documented limitations. It is independent of UnrealProbe and
+FastCombatSwitching and implements no startup optimizations.
