@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,13 +52,25 @@ STOP_TEXT = {
     "window_stable_nonblack": "window observer reported stable non-black frames",
     "probe_error": "probe reported an error",
     "ambiguous_instance": "another Rebirth instance was observed; refusing ambiguous capture",
+    "premature_launch": "gameplay process was created before ETW/collectors were ready; refusing premature launch",
+    "etw_unavailable": "required ETW collection could not be started; capture aborted before game launch",
 }
 
 CAPTURE_MODES = ("full", "etw_only", "etw_process_sampler", "etw_window_observer", "etw_probe")
+PROBE_MOD_NAME = "RebirthStartupProbe"
+PROBE_OWNER_MARKER = "spiritsoftheuniverse/ff7r:RebirthStartupProbe:v1"
 
 
 class AmbiguousTargetError(RuntimeError):
     """Raised when the target process identity cannot be established uniquely."""
+
+
+class PrematureLaunchError(RuntimeError):
+    """Raised when a gameplay process predates the READY TO LAUNCH / ETW-ready timestamp."""
+
+
+class ProbeIsolationError(RuntimeError):
+    """Raised when the owned probe cannot be safely isolated or restored."""
 
 
 def resolve_capture_components(args) -> dict:
@@ -267,11 +281,419 @@ def wpr_recording() -> tuple[bool, str]:
     return (recording if rc == 0 else False), text
 
 
-def wpr_profile_valid() -> tuple[bool, str]:
-    if not WPRP.exists():
+def wpr_profile_valid(profile_path: Path | None = None, profile_name: str | None = None) -> tuple[bool, str]:
+    profile_path = Path(profile_path) if profile_path is not None else WPRP
+    profile_name = profile_name or WPR_PROFILE
+    if not profile_path.exists():
         return False, "wprp missing"
-    rc, out, err = run_cmd(["wpr", "-profiledetails", f"{WPRP}!{WPR_PROFILE}"], timeout=60)
-    return rc == 0, ((out or "") + "\n" + (err or ""))[-1500:]
+    rc, out, err = run_cmd(["wpr", "-profiledetails", f"{profile_path}!{profile_name}"], timeout=60)
+    return rc == 0, ((out or "") + "\n" + (err or ""))
+
+
+def generate_runtime_wprp(run_dir: Path, run_id: str, base_profile: Path | None = None) -> tuple[Path, str]:
+    """Create a per-run WPR profile with unique profile and collector names.
+
+    Unique names prevent a residual collector/profile from an interrupted earlier
+    run from colliding with a new capture.  Ids inside the XML stay self-contained;
+    only the externally visible profile/collector Names (and profile Id) change.
+    """
+    base = Path(base_profile) if base_profile is not None else WPRP
+    text = base.read_text(encoding="utf-8")
+    token = re.sub(r"[^A-Za-z0-9]", "", str(run_id))[-14:] or hashlib.sha256(str(run_id).encode()).hexdigest()[:8]
+    profile_name = f"RebirthStartup{token}"
+    replacements = [
+        ('Name="RebirthStartup"', f'Name="{profile_name}"'),
+        ('Name="RebirthStartup Kernel Logger"', f'Name="RebirthStartup Kernel Logger {token}"'),
+        ('Name="RebirthStartup Event Collector"', f'Name="RebirthStartup Event Collector {token}"'),
+        ('Id="RebirthStartup.Verbose.File"', f'Id="{profile_name}.Verbose.File"'),
+    ]
+    for old, new in replacements:
+        if old not in text:
+            raise RuntimeError(f"WPR profile template missing expected attribute: {old}")
+        text = text.replace(old, new)
+    out = Path(run_dir) / "capture_profile.wprp"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    return out, profile_name
+
+
+def parse_logman_sessions(text: str) -> list[dict]:
+    """Parse `logman query -ets` lines into {name, status} records."""
+    sessions = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("Data Collector Set") or s.startswith("---") or s.startswith("The command"):
+            continue
+        m = re.match(r"^(.*?)\s+Trace\s+(Running|Stopped)\b", s)
+        if m:
+            sessions.append({"name": m.group(1).strip(), "status": m.group(2)})
+    return sessions
+
+
+def inspect_etw_sessions() -> dict:
+    """Inspect active ETW sessions; identify any residual sessions from this tool's prefix."""
+    rc, out, err = run_cmd(["logman", "query", "-ets"], timeout=30)
+    sessions = parse_logman_sessions(out or "")
+    ours = [s for s in sessions if s["name"].lower().startswith("rebirthstartup")]
+    return {
+        "query_returncode": rc,
+        "session_count": len(sessions),
+        "residual_rebirthstartup_sessions": ours,
+        "sessions": sessions[:80],
+        "query_error": ((err or "")[-500:] if rc != 0 else None),
+    }
+
+
+def stop_residual_own_etw_sessions(sessions: list[dict]) -> list[dict]:
+    """Stop only residual ETW sessions whose names are in this tool's own prefix.
+
+    Never touches unrelated system/vendor/Steam/other ETW sessions.
+    """
+    results = []
+    for s in sessions:
+        name = s.get("name") or ""
+        if not name.lower().startswith("rebirthstartup"):
+            continue
+        rc, out, err = run_cmd(["logman", "stop", name, "-ets"], timeout=30)
+        results.append({"name": name, "returncode": rc,
+                        "output": ((out or "") + (err or ""))[-500:]})
+    return results
+
+
+def start_wpr_for_capture(run_dir: Path, run_id: str, manifest: dict, clock: QpcToUtc,
+                          ts=None, say_fn=None) -> dict:
+    """Validate/start WPR with unique profile names; abort on any failure.
+
+    The caller decides whether ETW was required by the selected mode.  This helper
+    never starts the game; on failure it returns abort=True with the complete WPR
+    error text preserved in manifest and printed line-by-line to the console.
+    """
+    say_fn = say_fn or say
+    wpr_info = manifest.setdefault("capture", {}).setdefault("wpr", {})
+    wpr_info.setdefault("started", False)
+    wpr_info.setdefault("owned_session", False)
+    errors: list[str] = []
+    # Unique runtime profile avoids residual collector/profile name collisions.
+    try:
+        runtime_profile, runtime_name = generate_runtime_wprp(Path(run_dir), run_id)
+    except Exception as e:
+        msg = f"failed to generate runtime WPR profile: {type(e).__name__}: {e}"
+        wpr_info.update({"started": False, "owned_session": False, "skipped_reason": "runtime_profile_failed",
+                         "profile_error": msg})
+        say_fn(f"ERROR: {msg}")
+        return {"started": False, "abort": True, "reason": "runtime_profile_failed",
+                "errors": [msg], "wpr": wpr_info}
+    wpr_info["runtime_profile_path"] = str(runtime_profile)
+    wpr_info["runtime_profile_name"] = runtime_name
+    session_info = inspect_etw_sessions()
+    wpr_info["etw_sessions_before"] = session_info
+    valid, detail = wpr_profile_valid(runtime_profile, runtime_name)
+    wpr_info["profile_valid"] = valid
+    wpr_info["profile_detail"] = detail
+    if not valid:
+        msg = "WPR profile validation failed for runtime profile"
+        wpr_info["skipped_reason"] = "profile_validation_failed"
+        errors.append(msg)
+        say_fn(f"ERROR: {msg}")
+        say_fn("WPR OUTPUT BEGIN")
+        say_fn(detail)
+        say_fn("WPR OUTPUT END")
+        return {"started": False, "abort": True, "reason": "profile_validation_failed",
+                "errors": errors, "wpr": wpr_info}
+    if not fp.is_admin():
+        msg = "WPR kernel/file/stack collection requires an elevated process"
+        wpr_info["skipped_reason"] = "not_elevated"
+        wpr_info["detail"] = msg
+        errors.append(msg)
+        say_fn(f"ERROR: {msg}")
+        return {"started": False, "abort": True, "reason": "not_elevated", "errors": errors, "wpr": wpr_info}
+    rec, text = wpr_recording()
+    wpr_info["existing_session"] = rec
+    wpr_info["status_text_before"] = text
+    if rec:
+        msg = "an unrelated/existing WPR recording is active; refusing to interfere"
+        wpr_info["skipped_reason"] = "existing_unrelated_wpr_session"
+        wpr_info["detail"] = msg
+        errors.append(msg)
+        say_fn(f"ERROR: {msg}")
+        say_fn(text)
+        return {"started": False, "abort": True, "reason": "existing_unrelated_wpr_session",
+                "errors": errors, "wpr": wpr_info}
+    # If this tool's own prefix has residual sessions while WPR says not recording,
+    # stop only those own-prefix sessions; unrelated sessions are preserved.
+    if session_info.get("residual_rebirthstartup_sessions"):
+        cleanup = stop_residual_own_etw_sessions(session_info["residual_rebirthstartup_sessions"])
+        wpr_info["residual_session_cleanup"] = cleanup
+        for c in cleanup:
+            say_fn(f"Residual ETW session cleanup: name={c['name']} rc={c['returncode']}")
+    rc, out, err = run_cmd(["wpr", "-start", f"{runtime_profile}!{runtime_name}", "-filemode"], timeout=120)
+    full_output = (out or "") + ("\n" + err if err else "")
+    wpr_info["start_returncode"] = rc
+    if rc == 0:
+        wpr_info.update({"started": True, "owned_session": True,
+                         "start_utc": utc_ns_to_iso(clock.to_utc_ns(qpc_now()))})
+        if ts:
+            ts("wpr_started", profile=str(runtime_profile), profile_name=runtime_name)
+        say_fn("WPR collection started (owned by this run)")
+        return {"started": True, "abort": False, "reason": None, "errors": errors, "wpr": wpr_info}
+    # Failure: preserve and print the COMPLETE WPR output (no truncation).
+    wpr_info["skipped_reason"] = "wpr_start_failed"
+    wpr_info["start_error"] = full_output
+    wpr_info["start_error_full"] = full_output
+    wpr_info["etw_sessions_after_failure"] = inspect_etw_sessions()
+    msg = f"WPR start failed (rc={rc}); ETW required by capture mode"
+    errors.append(msg)
+    say_fn(f"ERROR: {msg}")
+    say_fn("WPR OUTPUT BEGIN")
+    for line in full_output.splitlines() or [full_output]:
+        say_fn(line)
+    say_fn("WPR OUTPUT END")
+    return {"started": False, "abort": True, "reason": "wpr_start_failed", "errors": errors, "wpr": wpr_info}
+
+
+# ---------------------------------------------------------------------------
+# Owned RebirthStartupProbe isolation (reversible, non-probe modes)
+# ---------------------------------------------------------------------------
+def _probe_owned_dir(ue4ss_root: Path) -> Path | None:
+    mods = Path(ue4ss_root) / "Mods"
+    target = mods / PROBE_MOD_NAME
+    if not target.is_dir():
+        return None
+    marker = target / ".startup-probe-owner"
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf-8", errors="replace").strip() == PROBE_OWNER_MARKER:
+            return target
+    except OSError:
+        pass
+    return None
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def isolate_owned_probe(ue4ss_root: Path, run_dir: Path) -> dict:
+    """Temporarily prevent owned RebirthStartupProbe from executing.
+
+    Modifies only the owned mod's own files and the probe entry in mods.txt /
+    mods.json.  Exact original bytes are backed up under run_dir/probe_isolation_backup
+    and restored by restore_probe_isolation().  Other mods are never changed.
+    """
+    ue4ss_root = Path(ue4ss_root)
+    mods = ue4ss_root / "Mods"
+    target = mods / PROBE_MOD_NAME
+    result = {"attempted": True, "active": False, "owned": False, "target": str(target),
+              "backup_dir": None, "originals": {}, "changes": [], "errors": []}
+    if not target.is_dir():
+        result["attempted"] = False
+        result["reason"] = "probe_not_installed"
+        return result
+    marker = target / ".startup-probe-owner"
+    owned = False
+    try:
+        owned = marker.is_file() and marker.read_text(encoding="utf-8", errors="replace").strip() == PROBE_OWNER_MARKER
+    except OSError:
+        owned = False
+    if not owned:
+        result["errors"].append("existing RebirthStartupProbe is not owned; refusing to modify")
+        raise ProbeIsolationError(result["errors"][-1])
+    result["owned"] = True
+    backup = Path(run_dir) / "probe_isolation_backup"
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+    backup.mkdir(parents=True, exist_ok=True)
+    result["backup_dir"] = str(backup)
+    tracked = [
+        ("mods.txt", mods / "mods.txt"),
+        ("mods.json", mods / "mods.json"),
+        ("enabled.txt", target / "enabled.txt"),
+        ("local_config.lua", target / "Scripts" / "local_config.lua"),
+    ]
+    # Back up exactly the files we may change.
+    for key, path in tracked:
+        if path.is_file():
+            dest = backup / key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest)
+            result["originals"][key] = {"existed": True, "sha256": _file_sha256(path), "path": str(path)}
+        else:
+            result["originals"][key] = {"existed": False, "sha256": None, "path": str(path)}
+    try:
+        # 1) mods.txt: disable only the RebirthStartupProbe entry (keep all other lines).
+        mt = mods / "mods.txt"
+        if mt.is_file():
+            with open(mt, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+            out_lines = []
+            changed = False
+            for ln in text.splitlines(keepends=True):
+                body = ln.rstrip("\r\n")
+                eol = ln[len(body):]
+                if ";" in body:
+                    out_lines.append(ln)
+                    continue
+                m = re.match(r"^(\s*" + re.escape(PROBE_MOD_NAME) + r"\s*:\s*)1(\s*)$", body)
+                if m:
+                    out_lines.append(m.group(1) + "0" + m.group(2) + eol)
+                    changed = True
+                else:
+                    out_lines.append(ln)
+            if changed:
+                tmp = mt.with_name(mt.name + ".startup-isolation.tmp")
+                with open(tmp, "w", encoding="utf-8", newline="") as f:
+                    f.write("".join(out_lines))
+                os.replace(tmp, mt)
+                result["changes"].append({"file": str(mt), "mechanism": "mods.txt", "action": "set probe disabled"})
+        # 2) mods.json: if it explicitly enables the probe, flip only that entry.
+        mj = mods / "mods.json"
+        if mj.is_file():
+            try:
+                data = json.loads(mj.read_text(encoding="utf-8"))
+                changed = False
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and item.get("mod_name") == PROBE_MOD_NAME:
+                            if item.get("mod_enabled") is not False:
+                                item["mod_enabled"] = False
+                                changed = True
+                if changed:
+                    tmp = mj.with_name(mj.name + ".startup-isolation.tmp")
+                    tmp.write_text(json.dumps(data, indent=4) + "\n", encoding="utf-8")
+                    os.replace(tmp, mj)
+                    result["changes"].append({"file": str(mj), "mechanism": "mods.json", "action": "set probe disabled"})
+            except (OSError, ValueError) as e:
+                result["errors"].append(f"mods.json inspect failed: {type(e).__name__}: {e}")
+        # 3) enabled.txt and stale local_config.lua: move out of mod folder.
+        for key, path in (("enabled.txt", target / "enabled.txt"),
+                          ("local_config.lua", target / "Scripts" / "local_config.lua")):
+            if path.is_file():
+                path.unlink()
+                result["changes"].append({"file": str(path), "mechanism": key,
+                                          "action": "removed/moved to backup so probe cannot start or use stale capture_dir"})
+        result["active"] = True
+        return result
+    except Exception:
+        # Roll back any partial isolation before propagating.
+        try:
+            restore_probe_isolation(result)
+        except Exception:
+            pass
+        raise
+
+
+def restore_probe_isolation(isolation: dict | None) -> dict:
+    """Restore exact original probe-related files from the isolation backup."""
+    res = {"attempted": False, "restored": False, "errors": [], "restored_files": []}
+    if not isolation or not isolation.get("active"):
+        return res
+    res["attempted"] = True
+    backup = Path(isolation["backup_dir"]) if isolation.get("backup_dir") else None
+    if backup is None or not backup.is_dir():
+        res["errors"].append("backup directory missing")
+        return res
+    for key, meta in (isolation.get("originals") or {}).items():
+        path = Path(meta["path"])
+        src = backup / key
+        try:
+            if meta.get("existed"):
+                if not src.is_file():
+                    res["errors"].append(f"backup missing for {key}")
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, path)
+                if meta.get("sha256") and _file_sha256(path) != meta["sha256"]:
+                    res["errors"].append(f"restored hash mismatch for {key}")
+                res["restored_files"].append(str(path))
+            else:
+                if path.exists():
+                    path.unlink()
+                res["restored_files"].append(str(path) + " (absent)")
+        except OSError as e:
+            res["errors"].append(f"{key}: {type(e).__name__}: {e}")
+    res["restored"] = not res["errors"]
+    isolation["active"] = not res["restored"]
+    isolation["restored"] = res["restored"]
+    return res
+
+
+def verify_probe_log(log_text: str | None, current_run_id: str) -> dict:
+    """Verify actual probe execution/isolation from UE4SS log text, not flags."""
+    text = log_text or ""
+    lines = text.splitlines()
+    started_patterns = ("Starting Lua mod 'RebirthStartupProbe'",
+                        "Mod 'RebirthStartupProbe' has enabled.txt",
+                        "[RebirthStartupProbe]",
+                        "RebirthStartupProbe extension loaded")
+    probe_started = [ln for ln in lines if "RebirthStartupProbe" in ln and
+                     any(p in ln for p in started_patterns)]
+    probe_disabled = [ln for ln in lines if "RebirthStartupProbe" in ln and
+                      ("disabled in mods.txt" in ln or "idle" in ln or "not configured" in ln)]
+    refs = sorted(set(re.findall(r"captures[/\\]startup[/\\]([A-Za-z0-9_.\-]+)", text)))
+    stale_refs = [r for r in refs if r != current_run_id]
+    probe_stale_lines = [ln for ln in lines if "RebirthStartupProbe" in ln and
+                         any(r in ln for r in stale_refs)]
+    return {
+        "checked": bool(text),
+        "probe_lines": len([ln for ln in lines if "RebirthStartupProbe" in ln]),
+        "probe_started_evidence": probe_started[:5],
+        "probe_disabled_evidence": probe_disabled[:5],
+        "referenced_capture_run_ids": refs,
+        "stale_capture_dir_references": stale_refs,
+        "stale_probe_lines": probe_stale_lines[:5],
+        "probe_executed": bool(probe_started),
+        "stale_capture_write_evidence": bool(probe_stale_lines),
+        "isolated": (not probe_started) and (not probe_stale_lines),
+    }
+
+
+def snapshot_other_capture_dirs(capture_root: Path, current_run_dir: Path) -> dict:
+    """Read-only snapshot of every file stat in other capture directories."""
+    root = Path(capture_root)
+    exclude = Path(current_run_dir).resolve()
+    snap = {}
+    if not root.is_dir():
+        return snap
+    for run_dir in root.iterdir():
+        try:
+            if not run_dir.is_dir() or run_dir.resolve() == exclude:
+                continue
+        except OSError:
+            continue
+        for f in run_dir.rglob("*"):
+            try:
+                if f.is_file():
+                    st = f.stat()
+                    snap[str(f)] = [int(st.st_size), int(st.st_mtime_ns)]
+            except OSError:
+                continue
+    return snap
+
+
+def diff_capture_snapshots(before: dict, after: dict) -> dict:
+    b_keys, a_keys = set(before), set(after)
+    added = sorted(a_keys - b_keys)
+    removed = sorted(b_keys - a_keys)
+    changed = sorted(k for k in (b_keys & a_keys) if before[k] != after[k])
+    return {"changed": changed, "added": added, "removed": removed,
+            "clean": not (changed or added or removed)}
+
+
+def check_creation_after_ready(creation_ns: int | None, ready_ns: int | None,
+                               tolerance_ns: int = 100_000_000) -> None:
+    """Raise PrematureLaunchError if the gameplay process predates readiness."""
+    if creation_ns is None or ready_ns is None:
+        raise PrematureLaunchError("cannot verify gameplay process creation time against READY TO LAUNCH timestamp")
+    if int(creation_ns) < int(ready_ns) - int(tolerance_ns):
+        raise PrematureLaunchError(
+            f"gameplay process created at {utc_ns_to_iso(creation_ns)} before READY TO LAUNCH "
+            f"({utc_ns_to_iso(ready_ns)}); close the game and rerun after the READY TO LAUNCH prompt")
 
 
 # ---------------------------------------------------------------------------
@@ -769,9 +1191,43 @@ def capture(args) -> int:
         say(f"Dry run: profile_valid={valid} existing_wpr_session={rec} admin={fp.is_admin()}")
         return 0
 
-    # ---------------- probe deployment ----------------
+    # Snapshot other capture directories (read-only) so stale probe writes can be
+    # detected after this run.  Original ETL/ETW data is never modified here.
+    capture_audit_before = snapshot_other_capture_dirs(out_root, run_dir)
+    manifest["capture"]["other_capture_dirs_audit"] = {
+        "snapshot_taken": True, "files_before": len(capture_audit_before),
+        "note": "read-only stat snapshot of other capture directories; changes during this run are reported",
+    }
+
+    # ---------------- pre-launch ETW: must be operational when required -------
+    wpr_info = manifest["capture"]["wpr"]
+    wpr_started = False
+    if mode_components["etw"]:
+        etw_res = start_wpr_for_capture(run_dir, run_id, manifest, clock, ts=ts, say_fn=say)
+        wpr_info = etw_res["wpr"]
+        if etw_res.get("abort") or not etw_res.get("started"):
+            wpr_info["skipped_reason"] = etw_res.get("reason") or "wpr_start_failed"
+            manifest["capture"]["wpr"] = wpr_info
+            manifest["errors"] = errors + list(etw_res.get("errors") or [])
+            manifest["status"] = "failed_etw_unavailable"
+            manifest["capture"]["stop_reason"] = "etw_unavailable"
+            manifest["capture"]["stop_reason_text"] = STOP_TEXT["etw_unavailable"]
+            manifest["unresolved"] = ["ETW required by capture mode but WPR was not operational; capture aborted before game launch"]
+            save_manifest()
+            say("ERROR: required ETW collection is not operational; aborting BEFORE game launch.")
+            return 1
+        wpr_started = True
+    else:
+        wpr_info["skipped_reason"] = "disabled_by_option"
+        wpr_info["started"] = False
+        wpr_info["owned_session"] = False
+        errors.append("ETW disabled by explicit option; degraded capture without ETW-dependent analysis")
+        say("WARNING: ETW disabled by explicit option; continuing degraded (no ETW-dependent analysis)")
+
+    # ---------------- probe isolation (non-probe modes) / deployment (probe modes) ----
     probe_preexisting = bool(actual.get("probe_installed"))
     probe_deployed_now = False
+    probe_isolation = None
     probe_requested = bool(mode_components["probe"]) and bool(actual.get("ue4ss_present"))
     if mode_components["probe"] and not actual.get("ue4ss_present"):
         errors.append("UE4SS not detected; probe mode falls back to external_only")
@@ -788,58 +1244,41 @@ def capture(args) -> int:
             inv2 = inventory_mods(Path(ue4ss["root"]))
             manifest["installed_configuration"]["mods"] = inv2
             manifest["installed_configuration"]["actual"]["probe_installed"] = True
+            manifest["capture"]["probe_isolation"] = {"needed": False, "reason": "probe mode deploys fresh config"}
         else:
             errors.append("probe deploy failed; continuing external-only")
             say("WARNING: probe deploy failed; continuing external-only")
+    elif not mode_components["probe"] and actual.get("ue4ss_present"):
+        # Non-probe modes must ensure the owned probe cannot execute.  Isolate via
+        # reversible changes to mods.txt / mods.json / enabled.txt / local_config.lua.
+        try:
+            probe_isolation = isolate_owned_probe(Path(ue4ss["root"]), run_dir)
+            manifest["capture"]["probe_isolation"] = probe_isolation
+            if probe_isolation.get("active"):
+                say("Probe isolation active: RebirthStartupProbe disabled via reversible config "
+                    "(mods.txt/mods.json/enabled.txt/local_config.lua); prior config will be restored after capture")
+                inv2 = inventory_mods(Path(ue4ss["root"]))
+                manifest["installed_configuration"]["mods"] = inv2
+            else:
+                say(f"Probe isolation: {probe_isolation.get('reason') or 'no installed owned probe'}")
+        except Exception as e:
+            msg = f"probe isolation failed: {type(e).__name__}: {e}"
+            errors.append(msg)
+            say(f"ERROR: {msg}")
+            manifest["capture"]["probe_isolation"] = {"error": str(e), "active": False}
+            manifest["errors"] = errors
+            manifest["status"] = "failed_probe_isolation"
+            save_manifest()
+            return 1
+    elif not actual.get("ue4ss_present"):
+        manifest["capture"]["probe_isolation"] = {"needed": False, "reason": "ue4ss_absent"}
     save_manifest()
     probe_effective = (probe_deployed_now and
                        manifest["installed_configuration"]["actual"]["probe_configuration_effective"] == "external_plus_ue4ss")
-    if not probe_effective:
-        # Probe disabled for this diagnostic mode / unavailable; do not consume
-        # stale probe outputs from a previous run.
-        pass
-
-    # ---------------- pre-launch ETW / coordinators ----------------
-    wpr_info = manifest["capture"]["wpr"]
-    wpr_started = False
-    wpr_skip_reason = None
-    if not mode_components["etw"]:
-        wpr_skip_reason = "disabled_by_option"
-    else:
-        valid, detail = wpr_profile_valid()
-        wpr_info["profile_valid"] = valid
-        if not valid:
-            wpr_skip_reason = "profile_validation_failed"
-            wpr_info["profile_detail"] = detail[-1000:]
-        elif not fp.is_admin():
-            wpr_skip_reason = "not_elevated"
-            wpr_info["detail"] = "WPR kernel/file/stack collection requires an elevated process"
-        else:
-            rec, text = wpr_recording()
-            wpr_info["existing_session"] = rec
-            wpr_info["status_text_before"] = text[-500:]
-            if rec:
-                wpr_skip_reason = "existing_unrelated_wpr_session"
-                wpr_info["detail"] = "an unrelated WPR recording is active; refusing to interfere"
-    if wpr_skip_reason:
-        wpr_info["skipped_reason"] = wpr_skip_reason
-        errors.append(f"ETW unavailable: {wpr_skip_reason}")
-        say(f"ETW unavailable: {wpr_skip_reason} (continuing with non-ETW observers)")
-    else:
-        rc, out, err = run_cmd(["wpr", "-start", f"{WPRP}!{WPR_PROFILE}", "-filemode"], timeout=120)
-        if rc == 0:
-            wpr_started = True
-            wpr_info.update({"started": True, "owned_session": True, "start_utc": utc_ns_to_iso(clock.to_utc_ns(qpc_now()))})
-            ts("wpr_started")
-            say("WPR collection started (owned by this run)")
-        else:
-            wpr_skip_reason = "wpr_start_failed"
-            wpr_info["start_error"] = ((out or "") + "\n" + (err or ""))[-1000:]
-            errors.append("ETW start failed; see capture.wpr.start_error")
-            say("WARNING: WPR start failed; continuing without ETW")
 
     stop_reason = None
     process_pid = None
+    creation_ns = None
     sampler = None
     observer = None
     probe_status = None
@@ -850,6 +1289,7 @@ def capture(args) -> int:
     frame_thread = None
     wpr_stopped = False
     identity = None
+    ready_to_launch_ns = None
     t_launch = time.perf_counter()
 
     try:
@@ -858,19 +1298,28 @@ def capture(args) -> int:
         proc = None
         launched_pid = None
         effective_launch_mode = "manual_launch" if manual_launch else args.launch_mode
+        ready_rec = ts("ready_to_launch", mode=mode_components["mode"],
+                       wpr_started=bool(wpr_started), probe_effective=bool(probe_effective),
+                       note="all pre-launch collectors required by the selected mode are operational")
+        ready_to_launch_ns = ready_rec["utc_ns"]
         if manual_launch:
-            ts("manual_launch_prompt", note="ETW collection active before user Steam launch")
+            say("READY TO LAUNCH")
             say("Launch FINAL FANTASY VII REBIRTH from your Steam library now.")
+            ts("manual_launch_prompt", note="ETW/pre-launch collectors operational before user Steam launch",
+               ready_to_launch_utc_ns=ready_to_launch_ns)
             launch_rec = ts("manual_launch_wait_begin", method="manual_steam_uri",
-                            steam_appid="2909400", note="collector does not launch the executable directly")
+                            steam_appid="2909400", note="collector does not launch the executable directly",
+                            ready_to_launch_utc_ns=ready_to_launch_ns)
             manifest["launch"] = {
                 "method": "manual_launch",
                 "dispatched": None,
                 "prompt": launch_rec,
+                "ready_to_launch": ready_rec,
+                "ready_to_launch_utc_ns": ready_to_launch_ns,
                 "steam_appid": "2909400",
                 "direct_launch_performed": False,
-                "note": ("user launches through Steam; collector anchors S00 to the actual "
-                         "Steam-launched gameplay process creation event"),
+                "note": ("user launches through Steam; collector requires gameplay process creation "
+                         "after READY TO LAUNCH and anchors S00 to the actual ETW ProcessStart event"),
             }
         else:
             ts("launch_dispatch_begin", method=args.launch_mode, note="launch request issued; NOT process creation")
@@ -878,7 +1327,7 @@ def capture(args) -> int:
                 try:
                     os.startfile(args.steam_uri)
                     launch_rec = ts("launch_dispatched", method="steam_uri", uri=args.steam_uri,
-                                    steam_appid="2909400")
+                                    steam_appid="2909400", ready_to_launch_utc_ns=ready_to_launch_ns)
                 except Exception as e:
                     errors.append(f"steam launch failed: {e}")
                     raise
@@ -886,9 +1335,12 @@ def capture(args) -> int:
                 say("WARNING: direct executable launch bypasses Steam AppID 2909400; prefer -LaunchMode steam")
                 proc = subprocess.Popen([str(exe)], cwd=str(exe_dir))
                 launched_pid = proc.pid
-                launch_rec = ts("launch_dispatched", method="direct_exe", exe=str(exe), launcher_child_pid=proc.pid)
+                launch_rec = ts("launch_dispatched", method="direct_exe", exe=str(exe), launcher_child_pid=proc.pid,
+                                ready_to_launch_utc_ns=ready_to_launch_ns)
             manifest["launch"] = {"method": args.launch_mode, "dispatched": launch_rec,
                                   "launcher_child_pid": launched_pid,
+                                  "ready_to_launch": ready_rec,
+                                  "ready_to_launch_utc_ns": ready_to_launch_ns,
                                   "direct_launch_performed": args.launch_mode == "direct",
                                   "note": "launch dispatch time is not process creation time"}
 
@@ -933,6 +1385,19 @@ def capture(args) -> int:
                 "multiple gameplay instances observed at discovery: " +
                 ", ".join(f"pid={p['pid']} ppid={p['ppid']}" for p in found))
         process_pid = int(found[0]["pid"])
+        creation_ns = process_creation_utc_ns(process_pid)
+        # Manual launch must not use a game process that was started before all
+        # required collectors were operational / READY TO LAUNCH was printed.
+        if manual_launch:
+            try:
+                check_creation_after_ready(creation_ns, ready_to_launch_ns)
+            except PrematureLaunchError:
+                manifest["launch"]["premature_launch"] = {
+                    "pid": process_pid, "creation_time_utc": utc_ns_to_iso(creation_ns),
+                    "ready_to_launch_utc": utc_ns_to_iso(ready_to_launch_ns),
+                    "rejected": True,
+                }
+                raise
         if not manual_launch and launched_pid is not None and process_pid != launched_pid:
             if process_alive(launched_pid):
                 raise AmbiguousTargetError(
@@ -951,7 +1416,6 @@ def capture(args) -> int:
         validate_launch_relationship(relationship, effective_launch_mode)
         image_path = relationship["gameplay_child"].get("image_path") or process_image_path(process_pid)
         found_qpc = qpc_now()
-        creation_ns = process_creation_utc_ns(process_pid)
         ts("process_observed", pid=process_pid, process_creation_utc_ns=creation_ns,
            poll_uncertainty_ms=30,
            note=("first poll that observed the Steam-launched gameplay child; S00 anchors to the ETW "
@@ -1142,6 +1606,11 @@ def capture(args) -> int:
             game_exited = True
             ts("game_process_exited", pid=process_pid, exit_code=(sampler.exit_code if sampler else None))
         ts("stop_triggered", reason=stop_reason, elapsed_since_launch_s=round(time.perf_counter() - t_launch, 3))
+    except PrematureLaunchError as e:
+        errors.append(f"premature launch rejected: {e}")
+        say(f"ERROR: premature launch rejected: {e}")
+        stop_reason = "premature_launch"
+        ts("premature_launch_rejected", reason=str(e))
     except AmbiguousTargetError as e:
         errors.append(f"ambiguous target instance: {e}")
         say(f"ERROR: ambiguous target instance, refusing capture: {e}")
@@ -1221,6 +1690,26 @@ def capture(args) -> int:
         elif probe_deployed_now:
             manifest["capture"]["probe_cleanup"] = {"attempted": False,
                                                     "reason": "pre-existing probe or -KeepProbe set"}
+        # Restore any reversible probe isolation performed for non-probe modes,
+        # regardless of how collection ended (normal stop, ambiguity, premature launch, exception).
+        if probe_isolation is not None and probe_isolation.get("active"):
+            try:
+                iso_restore = restore_probe_isolation(probe_isolation)
+                manifest["capture"]["probe_isolation_restore"] = iso_restore
+                manifest["capture"]["probe_isolation"] = probe_isolation
+                if not iso_restore.get("restored"):
+                    msg = ("probe isolation restore failed: " +
+                           "; ".join(iso_restore.get("errors") or []))
+                    errors.append(msg)
+                    say(f"ERROR: {msg}")
+                else:
+                    say("Probe isolation restored: prior UE4SS mod configuration files restored byte-for-byte")
+            except Exception as e:
+                msg = f"probe isolation restore exception: {type(e).__name__}: {e}"
+                errors.append(msg)
+                manifest["capture"]["probe_isolation_restore"] = {"attempted": True, "restored": False,
+                                                                   "errors": [msg]}
+                say(f"ERROR: {msg}")
         if sampler is not None:
             manifest["capture"]["process_sampler"] = {
                 "samples": sampler.samples, "thread_samples": sampler.thread_samples,
@@ -1258,7 +1747,9 @@ def capture(args) -> int:
         manifest["capture"]["stop_utc"] = utc_ns_to_iso(clock.to_utc_ns(stop_requested_rec))
         manifest["capture"]["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         manifest["errors"] = errors
-        if stop_reason == "ambiguous_instance" or not identity["consistent"]:
+        if stop_reason == "premature_launch":
+            manifest["status"] = "failed_premature_launch"
+        elif stop_reason == "ambiguous_instance" or not identity["consistent"]:
             manifest["status"] = "failed_ambiguous_instance"
         elif stop_reason in ("probe_menu_object_stable", "probe_menu_object_stable_and_screen_stable",
                            "probe_menu_object_stable_window_unavailable", "window_stable_nonblack"):
@@ -1274,13 +1765,70 @@ def capture(args) -> int:
         save_manifest()
         say(f"Collection stopped: {manifest['capture']['stop_reason_text']}")
 
+    # ---------------- post-collection audits (stale writes / probe isolation) ----
+    capture_audit_after = snapshot_other_capture_dirs(out_root, run_dir)
+    audit_diff = diff_capture_snapshots(capture_audit_before, capture_audit_after)
+    manifest["capture"]["other_capture_dirs_audit"].update({
+        "files_after": len(capture_audit_after),
+        "changed_files": audit_diff["changed"][:200],
+        "added_files": audit_diff["added"][:200],
+        "removed_files": audit_diff["removed"][:200],
+        "clean": audit_diff["clean"],
+    })
+    if not audit_diff["clean"]:
+        errors.append("stale writes detected in other capture directories during this run: " +
+                      "; ".join((audit_diff["changed"] + audit_diff["added"] + audit_diff["removed"])[:5]))
+        manifest["status"] = "failed_stale_capture_write"
+    log_text = None
+    ue4ss_log_path = run_dir / RUN_FILES["ue4ss_log"]
+    if ue4ss_log_path.exists():
+        try:
+            log_text = ue4ss_log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = None
+    probe_log = verify_probe_log(log_text, run_id)
+    is_probe_mode = bool(mode_components.get("probe"))
+    if not actual.get("ue4ss_present"):
+        probe_ok = True
+        probe_reason = "ue4ss_absent"
+    elif is_probe_mode:
+        if probe_effective:
+            probe_ok = bool(probe_log.get("checked")) and bool(probe_log.get("probe_executed")) and \
+                       not probe_log.get("stale_capture_write_evidence")
+            probe_reason = None if probe_ok else "probe mode expected owned probe execution without stale capture references"
+        else:
+            probe_ok = True
+            probe_reason = "probe mode not effective (external_only fallback)"
+    else:
+        probe_ok = bool(probe_log.get("checked")) and not probe_log.get("probe_executed") and \
+                   not probe_log.get("stale_capture_write_evidence")
+        if not probe_log.get("checked"):
+            probe_reason = "UE4SS log unavailable; cannot verify probe isolation"
+        elif probe_log.get("probe_executed"):
+            probe_reason = "RebirthStartupProbe executed in a non-probe capture mode"
+        elif probe_log.get("stale_capture_write_evidence"):
+            probe_reason = "probe log references a stale/previous capture directory"
+        else:
+            probe_reason = None
+    probe_log["mode"] = "probe" if is_probe_mode else "non_probe"
+    probe_log["ok"] = bool(probe_ok)
+    probe_log["failure_reason"] = probe_reason
+    manifest["capture"]["probe_isolation_verification"] = probe_log
+    if not probe_ok:
+        msg = f"probe isolation verification failed: {probe_reason}"
+        errors.append(msg)
+        say(f"ERROR: {msg}")
+        manifest["status"] = "failed_probe_isolation"
+    manifest["errors"] = errors
+    save_manifest()
+
     # ---------------- offline post-processing ----------------
-    if manifest.get("status") == "failed_ambiguous_instance":
+    if manifest.get("status", "").startswith("failed"):
         manifest["analysis"] = {"summary_generated": False,
-                                "error": "refused: ambiguous or inconsistent target identity; no combined analysis produced"}
+                                "error": f"refused: capture status {manifest.get('status')}; no combined analysis produced"}
         manifest["errors"] = errors
         save_manifest()
-        say("Refusing offline analysis: ambiguous/inconsistent target identity. Raw observations are kept local only.")
+        say(f"Refusing offline analysis: capture status {manifest.get('status')}. Raw observations are kept local only.")
         return 1
     say("Post-processing: ETW extraction, UE4SS log timeline, offline analysis...")
     # Update actual config after run (probe installed state etc.) is already recorded.
@@ -1302,6 +1850,34 @@ def capture(args) -> int:
         manifest["capture"]["etw_extract"] = {"ok": False, "error": wpr_info.get("skipped_reason") or "disabled"}
         save_manifest()
 
+    # Require real ETW payload for modes that request ETW: reject captures with no
+    # sample or context-switch events rather than classifying them as successful.
+    if mode_components["etw"]:
+        meta = read_json(run_dir / RUN_FILES["etw_meta"], {}) or {}
+        counts = meta.get("counts") or {}
+        sample_events = int(counts.get("sample") or 0)
+        cswitch_events = int(counts.get("cswitch") or 0)
+        ready_events = int(counts.get("ready") or 0)
+        etw_ok = bool(meta.get("events_written") and sample_events > 0 and cswitch_events > 0)
+        manifest["capture"]["etw_completeness"] = {
+            "required": True, "events_written": meta.get("events_written"),
+            "sample_events": sample_events, "cswitch_events": cswitch_events,
+            "ready_events": ready_events, "events_lost": meta.get("events_lost"),
+            "ok": etw_ok,
+        }
+        if not etw_ok:
+            msg = (f"ETW required but incomplete: events_written={meta.get('events_written')} "
+                   f"sample={sample_events} cswitch={cswitch_events}")
+            errors.append(msg)
+            say(f"ERROR: {msg}")
+            manifest["status"] = "failed_etw_incomplete"
+            manifest["errors"] = errors
+            manifest["analysis"] = {"summary_generated": False,
+                                    "error": "refused: ETW required but no usable sample/context-switch events"}
+            save_manifest()
+            return 1
+        save_manifest()
+
     # ETW identity/ambiguity check after extraction (target PID present, no other
     # Rebirth instances overlapping the capture window).
     if manifest.get("target_identity") is not None:
@@ -1314,6 +1890,15 @@ def capture(args) -> int:
             manifest["process"]["s00_anchor_note"] = (
                 "S00 anchored to the ETW kernel ProcessStart event of the validated gameplay PID "
                 f"{manifest.get('process', {}).get('pid')} (launcher process start is not S00)")
+        elif mode_components["etw"]:
+            errors.append("ETW ProcessStart anchor unavailable for the validated gameplay PID")
+            manifest["status"] = "failed_etw_anchor"
+            manifest["errors"] = errors
+            manifest["analysis"] = {"summary_generated": False,
+                                    "error": "refused: ETW ProcessStart anchor for target gameplay PID unavailable"}
+            save_manifest()
+            say("Refusing offline analysis: ETW ProcessStart anchor for the gameplay PID is unavailable.")
+            return 1
         if not identity.get("consistent") or identity.get("ambiguous"):
             errors.append("target identity invalid after ETW check: inconsistent=" +
                           ",".join(identity.get("inconsistent_sources") or []) +

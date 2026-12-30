@@ -105,18 +105,47 @@ per-component state are recorded in `manifest.json` under `capture_mode` and
 
 **Manual Steam launch (`-ManualLaunch`).** Preflight refuses to continue if any
 Rebirth gameplay or launcher process is already running. The collector then
-starts elevated ETW (and any components selected by `-CaptureMode`), prints
-`Launch FINAL FANTASY VII REBIRTH from your Steam library now.`, and waits for the
-user to launch the game from Steam. It never launches `ff7rebirth.exe` or
+starts elevated ETW (and any components selected by `-CaptureMode`); only after
+all pre-launch collectors are operational does it print `READY TO LAUNCH` and
+`Launch FINAL FANTASY VII REBIRTH from your Steam library now.`, then waits for
+the user to launch the game from Steam. It never launches `ff7rebirth.exe` or
 `ff7rebirth_.exe` directly in manual mode. When the gameplay process appears it
 resolves the game-launcher (`ff7rebirth.exe`) / gameplay-child
 (`ff7rebirth_.exe`) / Steam (`steam.exe`/`steamwebhelper.exe`) ancestry,
 validates the gameplay executable path, rejects duplicate gameplay instances,
-and anchors S00 to the ETW ProcessStart event of the validated gameplay PID.
+and rejects processes created before `READY TO LAUNCH` (premature launches).
+It anchors S00 to the ETW ProcessStart event of the validated gameplay PID.
 Collection continues until the user marks menu readiness (ENTER or marker file),
 then stops ETW and performs offline analysis normally. Automatic launch likewise
 defaults to the Steam AppID 2909400 URI rather than the executable; `-LaunchMode
 direct` is retained only as an explicit legacy option.
+
+**ETW failure is fatal when ETW is requested.** Each capture generates a per-run
+WPR profile with unique profile/collector names to avoid collisions with residual
+collectors. Before starting, the collector inspects active ETW sessions with
+`logman query -ets`; only residual sessions in this tool's own `RebirthStartup`
+prefix may be stopped, and unrelated system/vendor sessions are preserved. If
+WPR profile validation, elevation, existing-session checks, or `wpr -start` fail
+while ETW is required by the selected mode, the complete WPR output (including
+error codes) is printed to the console and the capture aborts with
+`status=failed_etw_unavailable` **before** any game launch prompt or launch.
+An explicit `-NoEtw` capture is the only degraded non-ETW path, and it is never
+classified as an ETW-only capture. After extraction, ETW-required captures also
+verify the target ETW ProcessStart anchor and require nonzero sample and
+context-switch events (`status=failed_etw_incomplete` otherwise).
+
+**Probe isolation and stale-write prevention.** In non-probe capture modes, if
+the owned `RebirthStartupProbe` is installed, the collector temporarily disables
+every UE4SS enablement path: the `RebirthStartupProbe` line in `Mods/mods.txt`
+is set to `0`, that entry in `Mods/mods.json` is set `mod_enabled=false`, and
+`enabled.txt` plus `Scripts/local_config.lua` are moved to a backup under the run
+directory. Exact original bytes are restored after capture (including when the
+capture is aborted), and unrelated mods are never modified. The UE4SS log is
+checked after collection to verify the probe did not execute and that no log
+line references a stale/previous capture directory. Other capture directories
+are snapshotted before/after the run (read-only) and any file change/addition/
+removal is reported and fails the capture (`status=failed_stale_capture_write`);
+original ETL and extracted ETW data are never modified by this audit.
 
 **Target identity and multiple instances.** The collector records the target
 PID, full image path, parent PID, process creation time and launcher/child
@@ -130,10 +159,12 @@ silently mixing instances.
 
 **Elevation and existing WPR sessions.** WPR kernel/file/stack tracing requires an
 elevated process. If the launcher is not elevated and `-NoElevate` is not given it
-requests UAC. Before starting WPR it checks `wpr -status`; if any WPR recording is
-already active it refuses to interfere, does not cancel it, and continues with
-non-ETW observers (recorded as `existing_unrelated_wpr_session`). It only stops a
-WPR session it started itself (`owned_session = true`).
+requests UAC. Before starting WPR it checks `wpr -status`; if any unrelated WPR recording is
+already active it refuses to interfere, does not cancel it, and aborts the
+capture before launch when ETW is required (recorded as
+`existing_unrelated_wpr_session`). It only stops a WPR session it started itself
+(`owned_session = true`). Use an explicit `-NoEtw` capture for a degraded run
+without ETW-dependent analysis.
 
 **Probe cleanup.** The launcher installs the probe only for the run. When the game
 has exited, the owned `RebirthStartupProbe` folder is removed. If the game is still
